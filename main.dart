@@ -15,6 +15,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const String kVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'dev');
+const String kAppId = String.fromEnvironment('APP_ID', defaultValue: 'com.a2r.names');
+
+String mbText(int bytes) {
+  if (bytes <= 0) return '0 كيلو';
+  final mb = bytes / (1024 * 1024);
+  if (mb >= 1) return '${mb.toStringAsFixed(1)} ميجا';
+  return '${(bytes / 1024).toStringAsFixed(0)} كيلو';
+}
 
 final ValueNotifier<ThemeMode> themeNotifier = ValueNotifier(ThemeMode.light);
 
@@ -177,9 +185,108 @@ String accountLabelOf(String type, String name) {
 
 String? duplicateKey(String number) {
   final digits = number.replaceAll(RegExp(r'[^0-9]'), '');
-  if (digits.length >= 9) return digits.substring(digits.length - 9);
-  if (digits.length >= 7) return digits;
-  return null;
+  if (digits.length < 7) return null;
+  var normalized = digits;
+  if (normalized.startsWith('00')) normalized = normalized.substring(2);
+  // 20xxxxxxxxx (مصر بدون الصفر) = 0xxxxxxxxxx
+  if (normalized.startsWith('20') && normalized.length >= 11) {
+    normalized = '0${normalized.substring(2)}';
+  }
+  return normalized;
+}
+
+/// بيجمع الأسماء المكررة: نفس الرقم المطبّع بالظبط، ومش نفس جهة الاتصال.
+List<List<CRow>> duplicateGroupsOf(List<CRow> rows) {
+  final byNumber = <String, List<CRow>>{};
+  for (final row in rows) {
+    final key = duplicateKey(row.number);
+    if (key == null) continue;
+    byNumber.putIfAbsent(key, () => []).add(row);
+  }
+  final groups = <List<CRow>>[];
+  for (final entry in byNumber.entries) {
+    final contacts = entry.value.map((r) => r.contactId).toSet();
+    if (contacts.length < 2) continue;
+    final sorted = [...entry.value]
+      ..sort((a, b) {
+        final byRank = _rankOf(a.accountType).compareTo(_rankOf(b.accountType));
+        if (byRank != 0) return byRank;
+        final aUnnamed = a.name.trim().isEmpty || a.name == 'بدون اسم';
+        final bUnnamed = b.name.trim().isEmpty || b.name == 'بدون اسم';
+        if (aUnnamed != bUnnamed) return aUnnamed ? 1 : -1;
+        return a.name.compareTo(b.name);
+      });
+    groups.add(sorted);
+  }
+  groups.sort((a, b) => a.first.number.compareTo(b.first.number));
+  return groups;
+}
+
+int _rankOf(String type) {
+  final t = type.toLowerCase();
+  if (t.contains('sim')) return 2;
+  if (t == 'com.google') return 0;
+  if (t.isEmpty) return 1;
+  return 1;
+}
+
+/// بيحدد الجهات اللي تتحذف: النسخة اللي مش مختارة «تفضل»، وبس لو كل أرقامها
+/// موجودة في جهة اتصال تانية مش هتتحذف. أي جهة فيها رقم مش موجود في مكان تاني متلمسش.
+Set<String> dedupeVictims(
+  List<CRow> rows,
+  List<List<CRow>> groups,
+  Map<int, String> keepByGroup,
+) {
+  final numbersOf = <String, Set<String>>{};
+  for (final row in rows) {
+    final key = duplicateKey(row.number);
+    if (key == null) continue;
+    numbersOf.putIfAbsent(row.contactId, () => <String>{}).add(key);
+  }
+  final protected = <String>{};
+  final candidates = <String>{};
+  for (var i = 0; i < groups.length; i++) {
+    final keepKey = keepByGroup[i];
+    final group = groups[i];
+    final keepRow = group.firstWhere(
+      (r) => r.key == keepKey,
+      orElse: () => group.first,
+    );
+    protected.add(keepRow.contactId);
+    for (final row in group) {
+      if (row.contactId == keepRow.contactId) continue;
+      candidates.add(row.contactId);
+    }
+  }
+  candidates.removeAll(protected);
+
+  var changed = true;
+  while (changed) {
+    changed = false;
+    final survivors = <String, Set<String>>{};
+    for (final entry in numbersOf.entries) {
+      if (candidates.contains(entry.key)) continue;
+      for (final number in entry.value) {
+        survivors.putIfAbsent(number, () => <String>{}).add(entry.key);
+      }
+    }
+    for (final contact in [...candidates]) {
+      final numbers = numbersOf[contact] ?? const <String>{};
+      var safe = numbers.isNotEmpty;
+      for (final number in numbers) {
+        final others = survivors[number] ?? const <String>{};
+        if (others.isEmpty) {
+          safe = false;
+          break;
+        }
+      }
+      if (!safe) {
+        candidates.remove(contact);
+        changed = true;
+      }
+    }
+  }
+  return candidates;
 }
 
 List<CRow> buildRowsFromJson(List<dynamic> raw) {
@@ -258,6 +365,49 @@ String groupLetter(String name) {
   };
   final normalized = map[first] ?? first;
   return RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(normalized) ? normalized : '#';
+}
+
+String _vcardUnescape(String value) => value
+    .replaceAll('\\n', '\n')
+    .replaceAll('\\,', ',')
+    .replaceAll('\\;', ';')
+    .replaceAll('\\\\', '\\');
+
+/// بيقرا ملف vCard بسيط (اللي التطبيق بيعمله في النسخة الاحتياطية).
+List<Map<String, dynamic>> parseVcards(String text) {
+  final out = <Map<String, dynamic>>[];
+  String name = '';
+  String note = '';
+  var numbers = <String>[];
+  for (final raw in const LineSplitter().convert(text)) {
+    final line = raw.trim();
+    if (line.isEmpty) continue;
+    if (line.toUpperCase().startsWith('BEGIN:VCARD')) {
+      name = '';
+      note = '';
+      numbers = <String>[];
+    } else if (line.toUpperCase().startsWith('FN:')) {
+      name = _vcardUnescape(line.substring(3)).trim();
+    } else if (line.toUpperCase().startsWith('N:') && name.isEmpty) {
+      final parts = line.substring(2).split(';');
+      name = _vcardUnescape(parts.first).trim();
+    } else if (line.toUpperCase().startsWith('TEL')) {
+      final index = line.indexOf(':');
+      if (index >= 0) {
+        final value = _vcardUnescape(line.substring(index + 1)).trim();
+        if (value.isNotEmpty) numbers.add(value);
+      }
+    } else if (line.toUpperCase().startsWith('NOTE:')) {
+      note = _vcardUnescape(line.substring(5)).trim();
+    } else if (line.toUpperCase().startsWith('END:VCARD')) {
+      out.add({
+        'name': name,
+        'numbers': numbers,
+        'note': note,
+      });
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- تحديث
@@ -480,6 +630,13 @@ class _HomePageState extends State<HomePage> {
   bool _moving = false;
   int _moveDone = 0;
   int _moveTotal = 0;
+  bool _downloading = false;
+  bool _downloadReady = false;
+  bool _cancelDownload = false;
+  double? _downloadProgress;
+  int _downloadReceived = 0;
+  int _downloadTotal = 0;
+  String? _updateError;
 
   bool get _dark => themeNotifier.value == ThemeMode.dark;
 
@@ -516,6 +673,133 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     await _load();
+  }
+
+  Future<void> _downloadUpdate() async {
+    final info = _update;
+    if (info == null || _downloading) return;
+    setState(() {
+      _downloading = true;
+      _downloadReady = false;
+      _downloadProgress = 0;
+      _downloadReceived = 0;
+      _downloadTotal = 0;
+      _updateError = null;
+      _cancelDownload = false;
+    });
+    HttpClient? client;
+    IOSink? sink;
+    File? target;
+    try {
+      final cache = await getApplicationCacheDirectory();
+      final folder = Directory('${cache.path}/updates');
+      if (!folder.existsSync()) folder.createSync(recursive: true);
+      target = File('${folder.path}/a2r-${info.version}.apk');
+      if (target.existsSync()) target.deleteSync();
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+      final request = await client.getUrl(Uri.parse(info.apkUrl));
+      request.headers.set('User-Agent', 'A2R-Contacts');
+      final response = await request.close();
+      if (response.statusCode != 200) {
+        throw 'السيرفر رد ${response.statusCode}';
+      }
+      final total = response.contentLength;
+      var received = 0;
+      sink = target.openWrite();
+      await for (final chunk in response) {
+        if (_cancelDownload) break;
+        sink.add(chunk);
+        received += chunk.length;
+        if (!mounted) return;
+        setState(() {
+          _downloadReceived = received;
+          _downloadTotal = total > 0 ? total : 0;
+          _downloadProgress =
+              total > 0 ? (received / total).clamp(0.0, 1.0) : null;
+        });
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      if (_cancelDownload) {
+        if (target.existsSync()) target.deleteSync();
+        if (!mounted) return;
+        setState(() {
+          _downloading = false;
+          _downloadProgress = null;
+          _downloadReceived = 0;
+        });
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _downloadProgress = 1;
+        _downloadReady = true;
+      });
+      await _installApk(target.path);
+    } catch (e) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _downloadProgress = null;
+        _downloadReady = false;
+        _updateError = 'مش قادر ينزل التحديث: $e';
+      });
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  Future<void> _installApk(String path) async {
+    try {
+      final name = path.split('/').last;
+      await AndroidIntent(
+        action: 'action_view',
+        data: 'content://$kAppId.fileprovider/apk/$name',
+        type: 'application/vnd.android.package-archive',
+        flags: const [1, 268435456],
+      ).launch();
+      if (!mounted) return;
+      setState(() => _updateError = null);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _updateError =
+          'التحديث اتنزل، بس التسطيب محتاج تسمح للتطبيق إنه يسطّب. دوس «تسطيب» تاني ووافق.');
+    }
+  }
+
+  Future<void> _installDownloaded() async {
+    final info = _update;
+    if (info == null) return;
+    try {
+      final cache = await getApplicationCacheDirectory();
+      final file = File('${cache.path}/updates/a2r-${info.version}.apk');
+      if (!file.existsSync()) {
+        if (!mounted) return;
+        setState(() {
+          _downloadReady = false;
+          _updateError = 'الملف مش موجود، نزّله تاني.';
+        });
+        return;
+      }
+      await _installApk(file.path);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _updateError = 'مش قادر يفتح التسطيب: $e');
+    }
+  }
+
+  Future<void> _openUpdatePage() async {
+    final info = _update;
+    if (info == null) return;
+    try {
+      await launchUrl(Uri.parse(info.apkUrl),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {}
   }
 
   Future<void> _checkUpdate() async {
@@ -704,6 +988,152 @@ class _HomePageState extends State<HomePage> {
     } catch (_) {}
   }
 
+  Future<void> _restoreBackup() async {
+    setState(() => _status = 'بيدور على نسخة احتياطية...');
+    var files = <File>[];
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      files = dir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.toLowerCase().endsWith('.vcf'))
+          .toList()
+        ..sort((a, b) => b.path.compareTo(a.path));
+    } catch (_) {}
+    if (!mounted) return;
+    if (files.isEmpty) {
+      setState(() => _status = 'مفيش نسخة احتياطية محفوظة على الجهاز.');
+      return;
+    }
+    final latest = files.first;
+    final fileName = latest.path.split('/').last;
+    String text;
+    try {
+      text = await latest.readAsString();
+    } catch (e) {
+      setState(() => _status = 'مش قادر يقرا النسخة: $e');
+      return;
+    }
+    final entries = parseVcards(text);
+    if (entries.isEmpty) {
+      setState(() => _status = 'النسخة «$fileName» مفيهاش أسماء.');
+      return;
+    }
+    final existing = <String>{};
+    for (final row in _all) {
+      final key = duplicateKey(row.number);
+      if (key != null) existing.add(key);
+    }
+    final pending = <Map<String, dynamic>>[];
+    var skipped = 0;
+    for (final entry in entries) {
+      final all = (entry['numbers'] as List).cast<String>();
+      final name = (entry['name'] as String).trim();
+      final numbers = all.where((n) {
+        final key = duplicateKey(n);
+        return key == null || !existing.contains(key);
+      }).toList();
+      if (all.isEmpty && name.isEmpty) {
+        skipped++;
+        continue;
+      }
+      if (all.isNotEmpty && numbers.isEmpty) {
+        skipped++;
+        continue;
+      }
+      for (final number in numbers) {
+        final key = duplicateKey(number);
+        if (key != null) existing.add(key);
+      }
+      pending.add({
+        'name': name,
+        'numbers': numbers,
+        'note': entry['note'],
+      });
+    }
+    if (!mounted) return;
+    setState(() => _status = '');
+    if (pending.isEmpty) {
+      setState(() => _status = 'كل اللي في «$fileName» موجود عندك بالفعل.');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('استرجاع من النسخة'),
+        content: Text(
+            'آخر نسخة: $fileName\n'
+            'فيها ${entries.length} اسم. هيرجع ${pending.length} اسم'
+            '${skipped > 0 ? '، و$skipped موجودين عندك أصلاً' : ''}.\n'
+            'الأسماء الموجودة مش هتتكرر.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('رجّعهم'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    List<Account> accounts = [];
+    try {
+      accounts = (await FlutterContacts.accounts.getAll())
+          .where((a) => !a.type.toLowerCase().contains('sim'))
+          .toList();
+    } catch (_) {}
+    if (!mounted) return;
+
+    setState(() {
+      _busy = true;
+      _status = 'بيرجع 0 من ${pending.length}';
+    });
+    var done = 0;
+    var failed = 0;
+    for (final item in pending) {
+      final name = (item['name'] as String).trim();
+      final numbers = (item['numbers'] as List).cast<String>();
+      final note = (item['note'] as String).trim();
+      Account? account;
+      final marker = note.indexOf('الحساب:');
+      if (marker >= 0) {
+        final label = note.substring(marker + 'الحساب:'.length).trim();
+        for (final candidate in accounts) {
+          if (accountLabelOf(candidate.type, candidate.name) == label) {
+            account = candidate;
+            break;
+          }
+        }
+      }
+      account ??= accounts.isEmpty ? null : accounts.first;
+      try {
+        await FlutterContacts.create(
+          Contact(
+            name: Name(first: name.isEmpty ? numbers.first : name),
+            phones: [for (final number in numbers) Phone(number: number)],
+          ),
+          account: account,
+        );
+        done++;
+      } catch (_) {
+        failed++;
+      }
+      if (!mounted) return;
+      setState(() => _status = 'بيرجع ${done + failed} من ${pending.length}');
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _status = 'رجع $done اسم من «$fileName»'
+          '${failed > 0 ? ' · فشل $failed' : ''}';
+    });
+    await _load(showSpinner: false);
+  }
+
   // -------------------------------------------------------- الحذف والتراجع
 
   Future<void> _confirmDelete() async {
@@ -865,63 +1295,29 @@ class _HomePageState extends State<HomePage> {
     await _load(showSpinner: false);
   }
 
-  Future<void> _deleteDuplicates() async {
-    final groups = <String, List<CRow>>{};
-    for (final row in _all) {
-      final key = duplicateKey(row.number);
-      if (key == null) continue;
-      groups.putIfAbsent(key, () => []).add(row);
-    }
-    final victims = <CRow>[];
-    final seenContacts = <String>{};
-    for (final group in groups.values) {
-      if (group.length < 2) continue;
-      group.sort((a, b) => _rank(a.accountType).compareTo(_rank(b.accountType)));
-      for (final row in group.skip(1)) {
-        if (seenContacts.add(row.contactId)) victims.add(row);
-      }
-    }
-    if (victims.isEmpty) {
+  Future<void> _reviewDuplicates() async {
+    final groups = duplicateGroupsOf(_all);
+    if (groups.isEmpty) {
       setState(() => _status = 'مفيش أرقام مكررة.');
       return;
     }
-    final dark = _dark;
-    final pairs = <List<CRow>>[];
-    for (final group in groups.values) {
-      if (group.length < 2) continue;
-      final keep = group.first;
-      for (final victim in group.skip(1)) {
-        if (victims.contains(victim)) pairs.add([victim, keep]);
-      }
-    }
+    final victims = await Navigator.push<Set<String>>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => DedupePage(rows: _all, groups: groups, dark: _dark),
+      ),
+    );
+    if (victims == null || victims.isEmpty || !mounted) return;
+    final rows = _all.where((r) => victims.contains(r.contactId)).toList();
+    final contacts = victims.length;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('حذف ${victims.length} مكرر'),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'كل واحدة هتتحذف وجنبها اللي هيفضل. مش هيتحذف حاجة قبل ما تدوس احذف.',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: dark ? const Color(0xFF9CA3AF) : kMuted,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Flexible(
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: pairs.length,
-                  itemBuilder: (context, index) => _duplicateCard(pairs[index]),
-                ),
-              ),
-            ],
-          ),
-        ),
+        title: Text('حذف $contacts جهة اتصال'),
+        content: Text(
+            'هيتحذف $contacts جهة اتصال ($contacts من الأسماء المكررة).\n'
+            'النسخة اللي اخترت إنها تفضل مش هتتلمس.\n'
+            'هتتعمل نسخة vCard قبل الحذف، وتقدر ترجعهم من «استرجاع من النسخة الاحتياطية».'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -929,71 +1325,13 @@ class _HomePageState extends State<HomePage> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
-            child: Text('احذف ${victims.length}',
+            child: Text('احذف $contacts',
                 style: const TextStyle(color: kRed)),
           ),
         ],
       ),
     );
-    if (ok == true) await _doDelete(victims);
-  }
-
-  Widget _duplicateCard(List<CRow> pair) {
-    final dark = _dark;
-    final victim = pair[0];
-    final keep = pair[1];
-    Widget line(String label, CRow row, Color color) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label,
-              style: TextStyle(
-                  fontSize: 10.5, fontWeight: FontWeight.w700, color: color)),
-          const SizedBox(height: 2),
-          Text(
-            _describe(row),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12.5,
-              color: dark ? Colors.white : const Color(0xFF111827),
-            ),
-          ),
-        ],
-      );
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        color: dark ? kDarkBg : const Color(0xFFF8FAFC),
-        border: Border.all(
-            color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          line('هيتشال', victim, dark ? const Color(0xFFFCA5A5) : kRed),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Divider(
-                height: 1,
-                color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5)),
-          ),
-          line('هيفضل', keep, dark ? const Color(0xFF86EFAC) : const Color(0xFF15803D)),
-        ],
-      ),
-    );
-  }
-
-  int _rank(String type) {
-    final t = type.toLowerCase();
-    if (t.contains('sim')) return 2;
-    if (t == 'com.google') return 0;
-    if (t.isEmpty) return 1;
-    return 1;
+    if (ok == true) await _doDelete(rows);
   }
 
   // -------------------------------------------------------- خيارات السطر
@@ -1430,18 +1768,22 @@ class _HomePageState extends State<HomePage> {
           ),
           SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 1),
-            child: const Text('ترتيب وتجميع'),
+            child: const Text('استرجاع من النسخة الاحتياطية'),
           ),
           SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 2),
-            child: const Text('حذف المكرر كله'),
+            child: const Text('مراجعة المكرر'),
           ),
           SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 3),
-            child: Text(_dark ? 'وضع نهاري' : 'وضع ليلي'),
+            child: const Text('ترتيب وتجميع'),
           ),
           SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 4),
+            child: Text(_dark ? 'وضع نهاري' : 'وضع ليلي'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 5),
             child: const Text('سجل الأخطاء'),
           ),
         ],
@@ -1451,12 +1793,14 @@ class _HomePageState extends State<HomePage> {
       case 0:
         await _backupAll();
       case 1:
-        await _showSort();
+        await _restoreBackup();
       case 2:
-        await _deleteDuplicates();
+        await _reviewDuplicates();
       case 3:
-        await _toggleDark();
+        await _showSort();
       case 4:
+        await _toggleDark();
+      case 5:
         await _showErrorLog();
     }
   }
@@ -1947,36 +2291,20 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           if (_update != null)
-            Container(
-              color: dark ? const Color(0xFF1E3A8A) : const Color(0xFFE8EFFD),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'فيه نسخة جديدة ${_update!.version}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: dark ? kBlueLight : kBlue,
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () async {
-                      final uri = Uri.parse(_update!.apkUrl);
-                      await launchUrl(uri, mode: LaunchMode.externalApplication);
-                    },
-                    child: const Text('نزّل التحديث', style: TextStyle(fontSize: 12)),
-                  ),
-                  InkWell(
-                    onTap: () => setState(() => _update = null),
-                    child: const Padding(
-                      padding: EdgeInsets.all(4),
-                      child: Icon(Icons.close, size: 16),
-                    ),
-                  ),
-                ],
-              ),
+            UpdateBanner(
+              version: _update!.version,
+              dark: dark,
+              downloading: _downloading,
+              ready: _downloadReady,
+              progress: _downloadProgress,
+              receivedBytes: _downloadReceived,
+              totalBytes: _downloadTotal,
+              error: _updateError,
+              onDownload: _downloadUpdate,
+              onCancel: () => setState(() => _cancelDownload = true),
+              onInstall: _installDownloaded,
+              onBrowser: _openUpdatePage,
+              onClose: () => setState(() => _update = null),
             ),
           if (_loading) const LinearProgressIndicator(minHeight: 2),
           Padding(
@@ -2108,6 +2436,418 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- التحديث
+
+class UpdateBanner extends StatelessWidget {
+  final String version;
+  final bool dark;
+  final bool downloading;
+  final bool ready;
+  final double? progress;
+  final int receivedBytes;
+  final int totalBytes;
+  final String? error;
+  final VoidCallback onDownload;
+  final VoidCallback onCancel;
+  final VoidCallback onInstall;
+  final VoidCallback onBrowser;
+  final VoidCallback onClose;
+
+  const UpdateBanner({
+    super.key,
+    required this.version,
+    required this.dark,
+    required this.downloading,
+    required this.ready,
+    required this.progress,
+    required this.receivedBytes,
+    required this.totalBytes,
+    required this.error,
+    required this.onDownload,
+    required this.onCancel,
+    required this.onInstall,
+    required this.onBrowser,
+    required this.onClose,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final background = dark ? const Color(0xFF1E3A8A) : const Color(0xFFE8EFFD);
+    final foreground = dark ? kBlueLight : kBlue;
+    final muted = dark ? const Color(0xFFC7D2FE) : const Color(0xFF1E40AF);
+    final String title;
+    if (downloading) {
+      final percent =
+          progress == null ? null : '${(progress! * 100).round()}%';
+      title = percent == null
+          ? 'بينزل التحديث $version…'
+          : 'بينزل التحديث $version… $percent من الحجم';
+    } else if (ready) {
+      title = 'التحديث $version اتنزل';
+    } else {
+      title = 'فيه نسخة جديدة $version';
+    }
+    final sizeLine = totalBytes > 0
+        ? '${mbText(receivedBytes)} من ${mbText(totalBytes)}'
+        : mbText(receivedBytes);
+    return Container(
+      color: background,
+      padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(
+                downloading
+                    ? Icons.downloading
+                    : (ready ? Icons.check_circle_outline : Icons.system_update),
+                size: 16,
+                color: foreground,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: foreground,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: downloading ? null : onClose,
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    Icons.close,
+                    size: 16,
+                    color: downloading ? muted : foreground,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (downloading) ...[
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 5,
+                backgroundColor: dark
+                    ? const Color(0xFF1E3A8A)
+                    : const Color(0xFFCBD9F6),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    sizeLine,
+                    style: TextStyle(fontSize: 11, color: muted),
+                  ),
+                ),
+                TextButton(
+                  onPressed: onCancel,
+                  child: Text(
+                    'إلغاء',
+                    style: TextStyle(fontSize: 12, color: foreground),
+                  ),
+                ),
+              ],
+            ),
+          ] else if (ready) ...[
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                FilledButton(
+                  onPressed: onInstall,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: foreground,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(96, 36),
+                  ),
+                  child: const Text('تسطيب'),
+                ),
+                const SizedBox(width: 8),
+                if (error != null)
+                  TextButton(
+                    onPressed: onBrowser,
+                    child: Text(
+                      'فتح في المتصفح',
+                      style: TextStyle(fontSize: 12, color: foreground),
+                    ),
+                  ),
+              ],
+            ),
+            if (error != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                error!,
+                style: TextStyle(fontSize: 11, color: muted),
+              ),
+            ],
+          ] else ...[
+            if (error != null) ...[
+              const SizedBox(height: 4),
+              Text(error!, style: const TextStyle(fontSize: 11, color: kRed)),
+            ],
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: onDownload,
+                child: Text(
+                  error == null ? 'تحديث' : 'حاول تاني',
+                  style: TextStyle(fontSize: 12, color: foreground),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- مراجعة المكرر
+
+class DedupePage extends StatefulWidget {
+  final List<CRow> rows;
+  final List<List<CRow>> groups;
+  final bool dark;
+
+  const DedupePage({
+    super.key,
+    required this.rows,
+    required this.groups,
+    required this.dark,
+  });
+
+  @override
+  State<DedupePage> createState() => _DedupePageState();
+}
+
+class _DedupePageState extends State<DedupePage> {
+  final Map<int, String> _keep = {};
+
+  @override
+  void initState() {
+    super.initState();
+    for (var i = 0; i < widget.groups.length; i++) {
+      _keep[i] = widget.groups[i].first.key;
+    }
+  }
+
+  Set<String> get _victims =>
+      dedupeVictims(widget.rows, widget.groups, _keep);
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = widget.dark;
+    final victims = _victims;
+    return Scaffold(
+      appBar: AppBar(title: const Text('مراجعة المكرر')),
+      body: ListView.builder(
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+        itemCount: widget.groups.length + 1,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 10),
+              child: Text(
+                'دوس على النسخة اللي عايزها تفضل في كل مجموعة. '
+                'اللي تحتها هيتشال. أي نسخة فيها رقم مش موجود في مكان تاني مش هتتشال.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: dark ? const Color(0xFF9CA3AF) : kMuted,
+                ),
+              ),
+            );
+          }
+          return _groupCard(index - 1, dark, victims);
+        },
+      ),
+      bottomNavigationBar: Container(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+        decoration: BoxDecoration(
+          color: dark ? kDarkSurface : const Color(0xFFF8FAFC),
+          border: Border(
+            top: BorderSide(
+              color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5),
+            ),
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                '${widget.groups.length} رقم مكرر · هيتحذف ${victims.length}',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: dark ? Colors.white : const Color(0xFF111827),
+                ),
+              ),
+            ),
+            FilledButton(
+              onPressed: victims.isEmpty
+                  ? null
+                  : () => Navigator.pop(context, victims),
+              style: FilledButton.styleFrom(
+                backgroundColor: kRed,
+                foregroundColor: Colors.white,
+              ),
+              child: Text('احذف ${victims.length}'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _groupCard(int index, bool dark, Set<String> victims) {
+    final group = widget.groups[index];
+    final keepKey = _keep[index] ?? group.first.key;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        color: dark ? kDarkBg : const Color(0xFFF8FAFC),
+        border: Border.all(
+          color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'رقم مكرر · ${group.first.number}',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: dark ? kBlueLight : kBlue,
+                  ),
+                ),
+              ),
+              Text(
+                '${group.length} نسخ',
+                style: const TextStyle(fontSize: 10.5, color: kMuted),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final row in group) _copyRow(row, keepKey, index, dark, victims),
+        ],
+      ),
+    );
+  }
+
+  Widget _copyRow(
+    CRow row,
+    String keepKey,
+    int index,
+    bool dark,
+    Set<String> victims,
+  ) {
+    final selected = row.key == keepKey;
+    final willDelete = victims.contains(row.contactId);
+    final green = dark ? const Color(0xFF86EFAC) : const Color(0xFF15803D);
+    final red = dark ? const Color(0xFFFCA5A5) : kRed;
+    final muted = dark ? const Color(0xFF9CA3AF) : kMuted;
+    final label = selected ? 'هيفضل' : (willDelete ? 'هيتشال' : 'مش هيتشال');
+    final labelColor = selected ? green : (willDelete ? red : muted);
+    final title = row.name.trim().isEmpty || row.name == 'بدون اسم'
+        ? (row.number.isEmpty ? 'بدون اسم' : row.number)
+        : row.name;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Material(
+        color: selected
+            ? (dark ? const Color(0xFF16233F) : Colors.white)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => setState(() => _keep[index] = row.key),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: selected
+                    ? (dark ? kBlueLight : kBlue)
+                    : (dark
+                        ? const Color(0xFF1F2937)
+                        : const Color(0xFFE8EDF5)),
+                width: selected ? 1.4 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  selected ? Icons.check_circle : Icons.radio_button_unchecked,
+                  size: 18,
+                  color: selected ? green : muted,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: dark ? Colors.white : const Color(0xFF111827),
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${row.accountLabel}${row.number.isEmpty ? '' : ' · ${row.number}'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11, color: muted),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: labelColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: labelColor,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
