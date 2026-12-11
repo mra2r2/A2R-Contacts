@@ -448,6 +448,67 @@ class SimInfo {
 }
 
 const MethodChannel kSimChannel = MethodChannel('a2r/sim_info');
+const MethodChannel kFileChannel = MethodChannel('a2r/files');
+
+class SimAdnInfo {
+  final bool supported;
+  final List<Map<String, dynamic>> files;
+  const SimAdnInfo(this.supported, this.files);
+}
+
+/// بيجيب مساحات الشريحة اللي تقبل كتابة أسماء (ADN) — أندرويد 12 وأحدث.
+Future<SimAdnInfo> simAdnInfo() async {
+  try {
+    final map = await kSimChannel.invokeMethod<Map>('simAdn');
+    if (map == null) return const SimAdnInfo(false, []);
+    final supported = map['supported'] == true;
+    final files = <Map<String, dynamic>>[];
+    final raw = map['files'];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) files.add(Map<String, dynamic>.from(item));
+      }
+    }
+    return SimAdnInfo(supported, files);
+  } catch (_) {
+    return const SimAdnInfo(false, []);
+  }
+}
+
+/// بيكتب اسم ورقم على الشريحة. بيرجع true لو اتحفظ.
+Future<bool> simCopyRecord(int subscriptionId, String name, String number) async {
+  try {
+    final ok = await kSimChannel.invokeMethod<bool>('simCopy', {
+      'subscriptionId': subscriptionId,
+      'name': name,
+      'number': number,
+    });
+    return ok == true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// بيفتح شاشة اختيار ملف ويرجع محتواه (vCard).
+Future<String?> pickVcfFile() async {
+  try {
+    return await kFileChannel.invokeMethod<String>('pickVcf');
+  } catch (_) {
+    return null;
+  }
+}
+
+/// بيفتح شاشة «حفظ في» ويكتب الملف في المكان اللي يختاره المستخدم.
+Future<String?> saveVcfFile(String name, String text) async {
+  try {
+    return await kFileChannel.invokeMethod<String>('saveVcf', {
+      'name': name,
+      'text': text,
+    });
+  } catch (_) {
+    return null;
+  }
+}
 
 String _clean(dynamic value) => ((value as String?) ?? '').trim();
 
@@ -630,6 +691,7 @@ class _HomePageState extends State<HomePage> {
   bool _moving = false;
   int _moveDone = 0;
   int _moveTotal = 0;
+  String _progressLabel = 'بينقل';
   bool _downloading = false;
   bool _downloadReady = false;
   bool _cancelDownload = false;
@@ -1014,9 +1076,46 @@ class _HomePageState extends State<HomePage> {
       setState(() => _status = 'مش قادر يقرا النسخة: $e');
       return;
     }
+    await _importVcards(text, 'النسخة: $fileName');
+  }
+
+  Future<void> _openNamesFile() async {
+    setState(() => _status = 'بيفتح ملف الأسماء...');
+    final text = await pickVcfFile();
+    if (!mounted) return;
+    if (text == null || text.trim().isEmpty) {
+      setState(() => _status = 'مفيش ملف اتفتح.');
+      return;
+    }
     final entries = parseVcards(text);
     if (entries.isEmpty) {
-      setState(() => _status = 'النسخة «$fileName» مفيهاش أسماء.');
+      setState(() => _status = 'الملف مش فيه أسماء مفهومة.');
+      return;
+    }
+    final existing = <String>{};
+    for (final row in _all) {
+      final key = duplicateKey(row.number);
+      if (key != null) existing.add(key);
+    }
+    setState(() => _status = '');
+    final picked = await Navigator.push<List<Map<String, dynamic>>>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => NamesFilePage(
+          entries: entries,
+          existing: existing,
+          dark: _dark,
+        ),
+      ),
+    );
+    if (picked == null || picked.isEmpty || !mounted) return;
+    await _addEntries(picked, 'الملف');
+  }
+
+  Future<void> _importVcards(String text, String sourceName) async {
+    final entries = parseVcards(text);
+    if (entries.isEmpty) {
+      setState(() => _status = '$sourceName مفيهاش أسماء.');
       return;
     }
     final existing = <String>{};
@@ -1054,16 +1153,15 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     setState(() => _status = '');
     if (pending.isEmpty) {
-      setState(() => _status = 'كل اللي في «$fileName» موجود عندك بالفعل.');
+      setState(() => _status = 'كل اللي في $sourceName موجود عندك بالفعل.');
       return;
     }
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('استرجاع من النسخة'),
+        title: const Text('استرجاع أسماء'),
         content: Text(
-            'آخر نسخة: $fileName\n'
-            'فيها ${entries.length} اسم. هيرجع ${pending.length} اسم'
+            '$sourceName: فيها ${entries.length} اسم. هيتضاف ${pending.length} اسم'
             '${skipped > 0 ? '، و$skipped موجودين عندك أصلاً' : ''}.\n'
             'الأسماء الموجودة مش هتتكرر.'),
         actions: [
@@ -1073,13 +1171,18 @@ class _HomePageState extends State<HomePage> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('رجّعهم'),
+            child: const Text('ضيفهم'),
           ),
         ],
       ),
     );
     if (ok != true || !mounted) return;
+    await _addEntries(pending, sourceName);
+  }
 
+  Future<void> _addEntries(
+      List<Map<String, dynamic>> pending, String sourceName) async {
+    if (pending.isEmpty) return;
     List<Account> accounts = [];
     try {
       accounts = (await FlutterContacts.accounts.getAll())
@@ -1090,7 +1193,7 @@ class _HomePageState extends State<HomePage> {
 
     setState(() {
       _busy = true;
-      _status = 'بيرجع 0 من ${pending.length}';
+      _status = 'بيضيف 0 من ${pending.length}';
     });
     var done = 0;
     var failed = 0;
@@ -1123,15 +1226,35 @@ class _HomePageState extends State<HomePage> {
         failed++;
       }
       if (!mounted) return;
-      setState(() => _status = 'بيرجع ${done + failed} من ${pending.length}');
+      setState(() => _status = 'بيضيف ${done + failed} من ${pending.length}');
     }
     if (!mounted) return;
     setState(() {
       _busy = false;
-      _status = 'رجع $done اسم من «$fileName»'
+      _status = 'اتضاف $done اسم من $sourceName'
           '${failed > 0 ? ' · فشل $failed' : ''}';
     });
     await _load(showSpinner: false);
+  }
+
+  Future<void> _saveNamesFile() async {
+    if (_all.isEmpty) {
+      setState(() => _status = 'مفيش أسماء تحفظها.');
+      return;
+    }
+    final contacts = _all.map((r) => r.contactId).toSet().length;
+    final stamp = DateTime.now()
+        .toIso8601String()
+        .replaceAll(':', '')
+        .replaceAll('-', '')
+        .split('.')
+        .first;
+    setState(() => _status = 'بيجهز ملف الأسماء...');
+    final uri = await saveVcfFile('A2R-Contacts-$stamp.vcf', _vcard(_all));
+    if (!mounted) return;
+    setState(() => _status = uri == null
+        ? 'مفيش ملف اتحفظ.'
+        : 'اتحفظ ملف فيه $contacts جهة اتصال');
   }
 
   // -------------------------------------------------------- الحذف والتراجع
@@ -1348,47 +1471,93 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _showActions(CRow row) async {
-    final items = <String>[
-      'اتصال',
-      'رسالة',
-      'واتساب',
-      'نسخ الرقم',
-      'تعديل الاسم',
-      'صورة',
-      'نقل لحساب تاني',
-    ];
-    final which = await showDialog<int>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: Text('${_title(row)}\n${row.number} · ${row.accountLabel}'),
-        children: [
-          for (var i = 0; i < items.length; i++)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, i),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: Text(items[i]),
-              ),
-            ),
-        ],
+    final edit = await Navigator.push<ContactEdit>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => EditContactPage(
+          row: row,
+          dark: _dark,
+          loadFull: _fetchFull,
+          onCall: _call,
+          onSms: _sms,
+          onWhatsapp: _whatsapp,
+          onCopy: _copy,
+        ),
       ),
     );
-    if (which == null) return;
-    switch (which) {
-      case 0:
-        await _call(row.number);
-      case 1:
-        await _sms(row.number);
-      case 2:
-        await _whatsapp(row.number);
-      case 3:
-        await _copy(row.number);
-      case 4:
-        await _rename(row);
-      case 5:
-        await _photo(row);
-      case 6:
-        await _move(row);
+    if (edit == null || !mounted) return;
+    await _applyEdit(row, edit);
+  }
+
+  Future<void> _applyEdit(CRow row, ContactEdit edit) async {
+    setState(() {
+      _busy = true;
+      _status = 'بيحفظ التعديلات...';
+    });
+    try {
+      final contact = await _fetchFull(row.contactId);
+      if (contact == null) throw 'الجهة مش موجودة';
+      final name = edit.name.trim();
+      final phones = <Phone>[];
+      for (var i = 0; i < edit.numbers.length; i++) {
+        final number = edit.numbers[i].trim();
+        if (number.isEmpty) continue;
+        final label = i < contact.phones.length
+            ? contact.phones[i].label
+            : const Label(PhoneLabel.mobile);
+        phones.add(Phone(number: number, label: label));
+      }
+      Photo? photo = contact.photo;
+      if (edit.removePhoto) photo = null;
+      if (edit.photoBytes != null) {
+        photo = Photo(thumbnail: edit.photoBytes, fullSize: edit.photoBytes);
+      }
+      final target = edit.moveTo;
+      final targetLabel =
+          target == null ? null : accountLabelOf(target.type, target.name);
+      if (target != null && targetLabel != row.accountLabel) {
+        final backup = await _saveBackup([row]);
+        if (backup == null) throw 'مش قادر أعمل النسخة الاحتياطية';
+        await FlutterContacts.create(
+          Contact(
+            name: Name(
+              first: name.isEmpty
+                  ? (phones.isEmpty ? row.number : phones.first.number)
+                  : name,
+            ),
+            phones: phones,
+            photo: photo,
+          ),
+          account: target,
+        );
+        await FlutterContacts.delete(row.contactId);
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _status = 'اتحفظ واتنقل على «$targetLabel» · النسخة: $backup';
+        });
+      } else {
+        await FlutterContacts.update(
+          contact.copyWith(
+            name: Name(first: name.isEmpty ? _title(row) : name),
+            phones: phones,
+            photo: photo,
+            clearPhoto: edit.removePhoto && edit.photoBytes == null,
+          ),
+        );
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _status = 'اتحفظت التعديلات';
+        });
+      }
+      await _load(showSpinner: false);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _status = 'مش عارف يحفظ: $e';
+      });
     }
   }
 
@@ -1494,6 +1663,211 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// صف شريحة واحدة في نافذة اختيار الشريحة: الاسم والمساحة الفاضية.
+  Widget _simChoiceRow({
+    required Map<String, dynamic> file,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final slot = ((file['slot'] as num?)?.toInt() ?? 0) + 1;
+    final max = (file['max'] as num?)?.toInt() ?? 0;
+    final used = (file['used'] as num?)?.toInt() ?? 0;
+    final free = max > used ? max - used : 0;
+    final full = free == 0;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Material(
+        color: selected && !full
+            ? scheme.primary.withValues(alpha: 0.12)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          onTap: full ? null : onTap,
+          borderRadius: BorderRadius.circular(10),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+            child: Row(
+              children: [
+                Icon(
+                  selected && !full
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  size: 20,
+                  color: full
+                      ? scheme.outline
+                      : (selected ? scheme.primary : scheme.outline),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'SIM $slot',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: full ? scheme.outline : null,
+                        ),
+                      ),
+                      Text(
+                        full ? 'مليانة ($used من $max)' : 'فاضي $free من $max',
+                        style: TextStyle(fontSize: 12, color: scheme.outline),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _copyToSim() async {
+    final rows =
+        _selectedRows.where((r) => r.number.trim().isNotEmpty).toList();
+    if (rows.isEmpty) {
+      setState(() => _status = 'علّم على أرقام فيها أرقام الأول.');
+      return;
+    }
+    if (_busy || _moving) return;
+    setState(() => _status = 'بيشوف الشريحة...');
+    final info = await simAdnInfo();
+    if (!mounted) return;
+    setState(() => _status = '');
+    if (!info.supported) {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('النسخ على الشريحة'),
+          content: const Text(
+              'النسخ على الشريحة متاح من أندرويد 12 وأحدث. جهازك أقدم من كده، '
+              'ومفيش طريقة تانية معتمدة تكتب على الشريحة.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('تمام'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    if (info.files.isEmpty) {
+      setState(() => _status = 'مفيش شريحة متاحة للكتابة على الجهاز.');
+      return;
+    }
+    final total = rows.length;
+    final picked = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) {
+        var pick = info.files.indexWhere((file) {
+          final max = (file['max'] as num?)?.toInt() ?? 0;
+          final used = (file['used'] as num?)?.toInt() ?? 0;
+          return max > used;
+        });
+        if (pick < 0) pick = 0;
+        return StatefulBuilder(
+          builder: (context, setDialog) {
+            final target = info.files[pick];
+            final max = (target['max'] as num?)?.toInt() ?? 0;
+            final used = (target['used'] as num?)?.toInt() ?? 0;
+            final free = max > used ? max - used : 0;
+            final slot = ((target['slot'] as num?)?.toInt() ?? 0) + 1;
+            final scheme = Theme.of(context).colorScheme;
+            return AlertDialog(
+              title: Text(info.files.length > 1
+                  ? 'نسخ $total رقم على الشريحة'
+                  : 'نسخ $total رقم على SIM $slot'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (info.files.length > 1)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 2),
+                        child: Text(
+                          'اختار الشريحة اللي هتنسخ عليها:',
+                          style: TextStyle(fontSize: 13, color: scheme.outline),
+                        ),
+                      ),
+                    for (var i = 0; i < info.files.length; i++)
+                      _simChoiceRow(
+                        file: info.files[i],
+                        selected: i == pick,
+                        onTap: () => setDialog(() => pick = i),
+                      ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'هينسخ اسم ورقم بس، من غير صورة ولا أرقام زيادة.',
+                      style: TextStyle(fontSize: 12.5, color: scheme.outline),
+                    ),
+                    if (free > 0 && total > free)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          'المساحة الفاضية أقل من $total رقم، '
+                          'فـ ${total - free} هيفشلوا.',
+                          style: TextStyle(fontSize: 12.5, color: scheme.error),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('إلغاء'),
+                ),
+                TextButton(
+                  onPressed: free > 0
+                      ? () => Navigator.pop(context, target)
+                      : null,
+                  child: Text(free > 0 ? 'انسخ' : 'مفيش مساحة'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    final slot = ((picked['slot'] as num?)?.toInt() ?? 0) + 1;
+    final subscriptionId = (picked['subscriptionId'] as num?)?.toInt() ?? -1;
+    setState(() {
+      _busy = true;
+      _moving = true;
+      _progressLabel = 'بينسخ على الشريحة';
+      _moveDone = 0;
+      _moveTotal = rows.length;
+      _status = 'بينسخ على الشريحة...';
+    });
+    var done = 0;
+    var failed = 0;
+    for (final row in rows) {
+      final name = _unnamed(row) ? '' : row.name.trim();
+      final saved = await simCopyRecord(subscriptionId, name, row.number.trim());
+      if (saved) {
+        done++;
+      } else {
+        failed++;
+      }
+      if (!mounted) return;
+      setState(() => _moveDone = done + failed);
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _moving = false;
+      _progressLabel = 'بينقل';
+      _status = 'اتنسخ $done رقم على SIM $slot'
+          '${failed > 0 ? ' · فشل $failed (مساحة الشريحة أو رقم مش مقبول)' : ''}';
+    });
+  }
+
   Future<void> _moveSelected() async {
     final rows = _selectedRows;
     if (rows.isEmpty) {
@@ -1559,6 +1933,7 @@ class _HomePageState extends State<HomePage> {
       _moving = true;
       _moveDone = 0;
       _moveTotal = contacts.length;
+      _progressLabel = 'بينقل';
       _status = 'بيعمل نسخة وبينقل...';
     });
     final backup = await _saveBackup(rows);
@@ -1613,97 +1988,93 @@ class _HomePageState extends State<HomePage> {
     await _load(showSpinner: false);
   }
 
-  Future<void> _photo(CRow row) async {
-    final source = await showDialog<String>(
+  Future<void> _showMenu() async {
+    final which = await showDialog<int>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: Text('صورة لـ ${_title(row)}'),
+        title: Text('A2R Contacts $kVersion'),
         children: [
           SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 'gallery'),
-            child: const Text('من المعرض'),
+            onPressed: () => Navigator.pop(context, 0),
+            child: const Text('نسخة احتياطية لكل الأسماء'),
           ),
           SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 'camera'),
-            child: const Text('من الكاميرا'),
+            onPressed: () => Navigator.pop(context, 1),
+            child: const Text('استرجاع من النسخة الاحتياطية'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 6),
+            child: const Text('فتح ملف أسماء (vCard)'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 7),
+            child: const Text('حفظ كل الأسماء في ملف (vCard)'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 2),
+            child: const Text('مراجعة المكرر'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 3),
+            child: const Text('ترتيب وتجميع'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 4),
+            child: Text(_dark ? 'وضع نهاري' : 'وضع ليلي'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 5),
+            child: const Text('سجل الأخطاء'),
           ),
         ],
       ),
     );
-    if (source == null) return;
-    try {
-      final picked = await ImagePicker().pickImage(
-        source: source == 'camera' ? ImageSource.camera : ImageSource.gallery,
-        maxWidth: 720,
-        maxHeight: 720,
-        imageQuality: 90,
-      );
-      if (picked == null) return;
-      setState(() => _status = 'بيحط الصورة...');
-      final bytes = await picked.readAsBytes();
-      final contact = await _fetchFull(row.contactId);
-      if (contact == null) throw 'الجهة مش موجودة';
-      await FlutterContacts.update(
-        contact.copyWith(photo: Photo(fullSize: Uint8List.fromList(bytes))),
-      );
-      setState(() => _status = 'اتحطت الصورة على ${_title(row)}');
-      await _load(showSpinner: false);
-    } catch (e) {
-      setState(() => _status = 'مش عارف يحط الصورة: $e');
+    switch (which) {
+      case 0:
+        await _backupAll();
+      case 1:
+        await _restoreBackup();
+      case 2:
+        await _reviewDuplicates();
+      case 3:
+        await _showSort();
+      case 4:
+        await _toggleDark();
+      case 5:
+        await _showErrorLog();
+      case 6:
+        await _openNamesFile();
+      case 7:
+        await _saveNamesFile();
     }
   }
 
-  Future<void> _move(CRow row) async {
-    setState(() => _status = 'بيجيب الحسابات...');
-    List<Account> accounts = [];
-    try {
-      accounts = await FlutterContacts.accounts.getAll();
-    } catch (_) {}
-    final options = accounts
-        .where((a) => !a.type.toLowerCase().contains('sim'))
-        .where((a) => accountLabelOf(a.type, a.name) != row.accountLabel)
-        .toList();
+  Future<void> _showErrorLog() async {
+    final log = await readErrorLog();
     if (!mounted) return;
-    setState(() => _status = '');
-    if (options.isEmpty) {
-      setState(() => _status = 'مفيش حساب تاني ينفع النقل عليه.');
-      return;
-    }
-    final picked = await showDialog<Account>(
+    await showDialog<void>(
       context: context,
-      builder: (context) => SimpleDialog(
-        title: Text(_describe(row)),
-        children: [
-          for (final account in options)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, account),
-              child: Text('نقل إلى ${accountLabelOf(account.type, account.name)}'),
+      builder: (context) => AlertDialog(
+        title: const Text('سجل الأخطاء'),
+        content: SingleChildScrollView(
+          child: Text(log.isEmpty ? 'مفيش أخطاء مسجلة.' : log,
+              style: const TextStyle(fontSize: 11)),
+        ),
+        actions: [
+          if (log.isNotEmpty)
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: log));
+              },
+              child: const Text('انسخ'),
             ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('تم'),
+          ),
         ],
       ),
     );
-    if (picked == null) return;
-    setState(() => _status = 'بينقل...');
-    try {
-      final backup = await _saveBackup([row]);
-      if (backup == null) throw 'مش قادر أعمل النسخة الاحتياطية';
-      final contact = await _fetchFull(row.contactId);
-      if (contact == null) throw 'الجهة مش موجودة';
-      final moved = Contact(
-        name: contact.name ?? Name(first: _title(row)),
-        phones: contact.phones.isEmpty
-            ? [Phone(number: row.number)]
-            : contact.phones,
-        photo: contact.photo,
-      );
-      await FlutterContacts.create(moved, account: picked);
-      await FlutterContacts.delete(row.contactId);
-      setState(() => _status =
-          'اتنقل على ${accountLabelOf(picked.type, picked.name)} · النسخة: $backup');
-      await _load(showSpinner: false);
-    } catch (e) {
-      setState(() => _status = 'مش عارف ينقل: $e');
-    }
   }
 
   Future<void> _backupAll() async {
@@ -1755,84 +2126,6 @@ class _HomePageState extends State<HomePage> {
     themeNotifier.value = dark ? ThemeMode.dark : ThemeMode.light;
     await prefsSetBool('dark', dark);
   }
-
-  Future<void> _showMenu() async {
-    final which = await showDialog<int>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: Text('A2R Contacts $kVersion'),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 0),
-            child: const Text('نسخة احتياطية لكل الأسماء'),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 1),
-            child: const Text('استرجاع من النسخة الاحتياطية'),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 2),
-            child: const Text('مراجعة المكرر'),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 3),
-            child: const Text('ترتيب وتجميع'),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 4),
-            child: Text(_dark ? 'وضع نهاري' : 'وضع ليلي'),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 5),
-            child: const Text('سجل الأخطاء'),
-          ),
-        ],
-      ),
-    );
-    switch (which) {
-      case 0:
-        await _backupAll();
-      case 1:
-        await _restoreBackup();
-      case 2:
-        await _reviewDuplicates();
-      case 3:
-        await _showSort();
-      case 4:
-        await _toggleDark();
-      case 5:
-        await _showErrorLog();
-    }
-  }
-
-  Future<void> _showErrorLog() async {
-    final log = await readErrorLog();
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('سجل الأخطاء'),
-        content: SingleChildScrollView(
-          child: Text(log.isEmpty ? 'مفيش أخطاء مسجلة.' : log,
-              style: const TextStyle(fontSize: 11)),
-        ),
-        actions: [
-          if (log.isNotEmpty)
-            TextButton(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: log));
-              },
-              child: const Text('انسخ'),
-            ),
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('تم'),
-          ),
-        ],
-      ),
-    );
-  }
-
   // -------------------------------------------------------- الواجهة
 
   List<String> get _accountChips {
@@ -2353,7 +2646,7 @@ class _HomePageState extends State<HomePage> {
                       Expanded(
                         child: Text(
                           _moving
-                              ? 'بينقل $_moveDone من $_moveTotal'
+                              ? '$_progressLabel $_moveDone من $_moveTotal'
                               : '${_selected.length} محدد',
                           style: TextStyle(
                             fontSize: 13,
@@ -2363,6 +2656,17 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                       ),
+                      if (!_moving)
+                        TextButton(
+                          onPressed: _busy ? null : _copyToSim,
+                          child: Text(
+                            'نسخ على الشريحة',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: dark ? kBlueLight : kBlue,
+                            ),
+                          ),
+                        ),
                       if (!_moving)
                         TextButton(
                           onPressed: () => setState(() => _selected.clear()),
@@ -2436,6 +2740,795 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- محتوى ملف الأسماء
+
+class NamesFilePage extends StatefulWidget {
+  final List<Map<String, dynamic>> entries;
+  final Set<String> existing;
+  final bool dark;
+
+  const NamesFilePage({
+    super.key,
+    required this.entries,
+    required this.existing,
+    required this.dark,
+  });
+
+  @override
+  State<NamesFilePage> createState() => _NamesFilePageState();
+}
+
+class _NamesFilePageState extends State<NamesFilePage> {
+  final TextEditingController _search = TextEditingController();
+  final Set<int> _selected = {};
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  String _title(Map<String, dynamic> entry) {
+    final name = (entry['name'] as String).trim();
+    if (name.isNotEmpty) return name;
+    final numbers = (entry['numbers'] as List).cast<String>();
+    if (numbers.isNotEmpty) return numbers.first;
+    return 'بدون اسم';
+  }
+
+  String _numbersText(Map<String, dynamic> entry) {
+    final numbers = (entry['numbers'] as List).cast<String>();
+    if (numbers.isEmpty) return 'بدون رقم';
+    return numbers.join(' · ');
+  }
+
+  bool _alreadyHave(Map<String, dynamic> entry) {
+    final numbers = (entry['numbers'] as List).cast<String>();
+    if (numbers.isEmpty) return false;
+    for (final number in numbers) {
+      final key = duplicateKey(number);
+      if (key == null) return false;
+      if (!widget.existing.contains(key)) return false;
+    }
+    return true;
+  }
+
+  List<int> get _visible {
+    final query = _search.text.trim().toLowerCase();
+    final digits = query.replaceAll(RegExp(r'[^0-9]'), '');
+    final out = <int>[];
+    for (var i = 0; i < widget.entries.length; i++) {
+      final entry = widget.entries[i];
+      if (query.isEmpty) {
+        out.add(i);
+        continue;
+      }
+      final name = (entry['name'] as String).toLowerCase();
+      final numbers = (entry['numbers'] as List).cast<String>();
+      if (name.contains(query)) {
+        out.add(i);
+        continue;
+      }
+      if (digits.isNotEmpty) {
+        for (final number in numbers) {
+          if (number.replaceAll(RegExp(r'[^0-9]'), '').contains(digits)) {
+            out.add(i);
+            break;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = widget.dark;
+    final visible = _visible;
+    final picked = widget.entries
+        .asMap()
+        .entries
+        .where((item) => _selected.contains(item.key))
+        .map((item) => item.value)
+        .toList();
+    return Scaffold(
+      appBar: AppBar(title: Text('ملف الأسماء (${widget.entries.length})')),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
+            child: TextField(
+              controller: _search,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                hintText: 'ابحث باسم أو رقم في الملف',
+                prefixIcon: const Icon(Icons.search, size: 18),
+                filled: true,
+                fillColor: dark ? kDarkField : kField,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide.none,
+                ),
+                isDense: true,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              ),
+              style: const TextStyle(fontSize: 14),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${visible.length} من ${widget.entries.length}',
+                    style: const TextStyle(fontSize: 11.5, color: kMuted),
+                  ),
+                ),
+                Text(
+                  'دوس على الاسم تختاره، وبعدين «ضيف المحدد»',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: dark ? const Color(0xFF9CA3AF) : kMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: visible.isEmpty
+                ? const Center(
+                    child: Text('مفيش نتائج',
+                        style: TextStyle(fontSize: 13, color: kMuted)),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(10, 4, 10, 10),
+                    itemCount: visible.length,
+                    itemBuilder: (context, index) =>
+                        _entryCard(visible[index], dark),
+                  ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: Container(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+        decoration: BoxDecoration(
+          color: dark ? kDarkSurface : const Color(0xFFF8FAFC),
+          border: Border(
+            top: BorderSide(
+              color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5),
+            ),
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                '${picked.length} محدد',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: dark ? Colors.white : const Color(0xFF111827),
+                ),
+              ),
+            ),
+            FilledButton(
+              onPressed:
+                  picked.isEmpty ? null : () => Navigator.pop(context, picked),
+              child: Text('ضيف المحدد (${picked.length})'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _entryCard(int index, bool dark) {
+    final entry = widget.entries[index];
+    final exists = _alreadyHave(entry);
+    final selected = _selected.contains(index);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Material(
+        color: selected
+            ? (dark ? const Color(0xFF16233F) : const Color(0xFFF5F8FF))
+            : (dark ? kDarkSurface : Colors.white),
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: exists
+              ? null
+              : () => setState(() {
+                    if (!_selected.remove(index)) _selected.add(index);
+                  }),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: selected
+                    ? (dark ? kBlueLight : kBlue)
+                    : (dark
+                        ? const Color(0xFF1F2937)
+                        : const Color(0xFFE8EDF5)),
+                width: selected ? 1.4 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  exists
+                      ? Icons.check_circle_outline
+                      : (selected
+                          ? Icons.check_circle
+                          : Icons.radio_button_unchecked),
+                  size: 18,
+                  color: exists
+                      ? kMuted
+                      : (selected ? (dark ? kBlueLight : kBlue) : kMuted),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _title(entry),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: dark ? Colors.white : const Color(0xFF111827),
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _numbersText(entry),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: dark ? const Color(0xFF9CA3AF) : kMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (exists)
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: kMuted.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Text(
+                      'موجود عندك',
+                      style: TextStyle(fontSize: 10, color: kMuted),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- تعديل جهة الاتصال
+
+class ContactEdit {
+  final String name;
+  final List<String> numbers;
+  final Uint8List? photoBytes;
+  final bool removePhoto;
+  final Account? moveTo;
+
+  const ContactEdit({
+    required this.name,
+    required this.numbers,
+    this.photoBytes,
+    this.removePhoto = false,
+    this.moveTo,
+  });
+}
+
+class EditContactPage extends StatefulWidget {
+  final CRow row;
+  final bool dark;
+  final Future<Contact?> Function(String id) loadFull;
+  final void Function(String number) onCall;
+  final void Function(String number) onSms;
+  final void Function(String number) onWhatsapp;
+  final void Function(String number) onCopy;
+
+  const EditContactPage({
+    super.key,
+    required this.row,
+    required this.dark,
+    required this.loadFull,
+    required this.onCall,
+    required this.onSms,
+    required this.onWhatsapp,
+    required this.onCopy,
+  });
+
+  @override
+  State<EditContactPage> createState() => _EditContactPageState();
+}
+
+class _EditContactPageState extends State<EditContactPage> {
+  final TextEditingController _name = TextEditingController();
+  final List<TextEditingController> _numbers = [];
+  List<Account> _accounts = const [];
+  Account? _target;
+  Uint8List? _photo;
+  Uint8List? _newPhoto;
+  bool _removePhoto = false;
+  bool _loading = true;
+  String _status = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    for (final controller in _numbers) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    var fullName = widget.row.name == 'بدون اسم' ? '' : widget.row.name;
+    var numbers = <String>[if (widget.row.number.isNotEmpty) widget.row.number];
+    Uint8List? photo;
+    try {
+      final contact = await widget.loadFull(widget.row.contactId);
+      if (contact != null) {
+        final parts = [
+          contact.name?.first ?? '',
+          contact.name?.middle ?? '',
+          contact.name?.last ?? '',
+        ].where((part) => part.trim().isNotEmpty).toList();
+        if (parts.isNotEmpty) fullName = parts.join(' ');
+        final phones = contact.phones
+            .map((phone) => phone.number.trim())
+            .where((number) => number.isNotEmpty)
+            .toList();
+        if (phones.isNotEmpty) numbers = phones;
+        photo = contact.photo?.thumbnail ?? contact.photo?.fullSize;
+      }
+    } catch (e) {
+      _status = 'مش قادر يقرا كل بيانات الجهة: $e';
+    }
+    if (!mounted) return;
+    setState(() {
+      _name.text = fullName;
+      _numbers
+        ..clear()
+        ..addAll(
+            (numbers.isEmpty ? [''] : numbers).map((n) => TextEditingController(text: n)));
+      _photo = photo;
+      _loading = false;
+    });
+    await _loadAccounts();
+  }
+
+  Future<void> _loadAccounts() async {
+    try {
+      final list = (await FlutterContacts.accounts.getAll())
+          .where((a) => !a.type.toLowerCase().contains('sim'))
+          .toList()
+        ..sort((a, b) => accountLabelOf(a.type, a.name)
+            .compareTo(accountLabelOf(b.type, b.name)));
+      Account? current;
+      for (final account in list) {
+        if (accountLabelOf(account.type, account.name) ==
+            widget.row.accountLabel) {
+          current = account;
+          break;
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _accounts = list;
+        _target = current;
+      });
+    } catch (_) {}
+  }
+
+  void _addNumber() {
+    setState(() => _numbers.add(TextEditingController()));
+  }
+
+  void _removeNumber(int index) {
+    if (_numbers.length <= 1) return;
+    final removed = _numbers.removeAt(index);
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) => removed.dispose());
+  }
+
+  Future<void> _pickPhoto(ImageSource source) async {
+    try {
+      final picked = await ImagePicker().pickImage(
+        source: source,
+        maxWidth: 900,
+        maxHeight: 900,
+        imageQuality: 85,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      if (!mounted) return;
+      setState(() {
+        _newPhoto = bytes;
+        _removePhoto = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _status = 'مش قادر يجيب الصورة: $e');
+    }
+  }
+
+  Future<void> _photoSheet() async {
+    final dark = widget.dark;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: dark ? kDarkSurface : Colors.white,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('صورة من المعرض'),
+              onTap: () => Navigator.pop(context, 'gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('صور من الكاميرا'),
+              onTap: () => Navigator.pop(context, 'camera'),
+            ),
+            if (_newPhoto != null || _photo != null)
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: kRed),
+                title: const Text('شيل الصورة',
+                    style: TextStyle(color: kRed)),
+                onTap: () => Navigator.pop(context, 'remove'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    if (choice == 'remove') {
+      setState(() {
+        _newPhoto = null;
+        _photo = null;
+        _removePhoto = true;
+      });
+      return;
+    }
+    await _pickPhoto(
+        choice == 'camera' ? ImageSource.camera : ImageSource.gallery);
+  }
+
+  Future<void> _accountSheet() async {
+    if (_accounts.isEmpty) {
+      setState(() => _status = 'مفيش حساب تاني ينفع النقل عليه.');
+      return;
+    }
+    final picked = await showDialog<Account>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('مكان التخزين'),
+        children: [
+          for (final account in _accounts)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, account),
+              child: Row(
+                children: [
+                  Icon(
+                    accountLabelOf(account.type, account.name) ==
+                            (_target == null
+                                ? widget.row.accountLabel
+                                : accountLabelOf(
+                                    _target!.type, _target!.name))
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    size: 18,
+                    color: kBlue,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(accountLabelOf(account.type, account.name)),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _target = picked);
+  }
+
+  void _save() {
+    final numbers = _numbers
+        .map((c) => c.text.trim())
+        .where((number) => number.isNotEmpty)
+        .toList();
+    if (_name.text.trim().isEmpty && numbers.isEmpty) {
+      setState(() => _status = 'اكتب اسم أو رقم الأول.');
+      return;
+    }
+    Navigator.pop(
+      context,
+      ContactEdit(
+        name: _name.text.trim(),
+        numbers: numbers,
+        photoBytes: _newPhoto,
+        removePhoto: _removePhoto,
+        moveTo: _target,
+      ),
+    );
+  }
+
+  Widget _quickAction(IconData icon, String label, VoidCallback onTap) {
+    final dark = widget.dark;
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
+            children: [
+              Icon(icon, size: 20, color: dark ? kBlueLight : kBlue),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: dark ? kBlueLight : kBlue,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = widget.dark;
+    final avatarBytes = _newPhoto ?? _photo;
+    final letter = _name.text.trim().isEmpty
+        ? '#'
+        : _name.text.trim().characters.first;
+    final number = _numbers.isEmpty ? widget.row.number : _numbers.first.text;
+    return Scaffold(
+      appBar: AppBar(title: const Text('تعديل جهة الاتصال')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
+              children: [
+                Center(
+                  child: Column(
+                    children: [
+                      InkWell(
+                        borderRadius: BorderRadius.circular(60),
+                        onTap: _photoSheet,
+                        child: Stack(
+                          children: [
+                            CircleAvatar(
+                              radius: 42,
+                              backgroundColor: dark
+                                  ? const Color(0xFF1F2937)
+                                  : const Color(0xFFE8EFFD),
+                              backgroundImage: avatarBytes == null
+                                  ? null
+                                  : MemoryImage(avatarBytes),
+                              child: avatarBytes == null
+                                  ? Text(
+                                      letter,
+                                      style: TextStyle(
+                                        fontSize: 30,
+                                        fontWeight: FontWeight.bold,
+                                        color: dark ? kBlueLight : kBlue,
+                                      ),
+                                    )
+                                  : null,
+                            ),
+                            Positioned(
+                              bottom: 0,
+                              right: 0,
+                              child: Container(
+                                padding: const EdgeInsets.all(5),
+                                decoration: BoxDecoration(
+                                  color: dark ? kBlueLight : kBlue,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: dark ? kDarkSurface : Colors.white,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: const Icon(Icons.photo_camera,
+                                    size: 14, color: Colors.white),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'دوس على الصورة عشان تغيّرها',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: dark ? const Color(0xFF9CA3AF) : kMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    _quickAction(Icons.call, 'اتصال',
+                        () => widget.onCall(number)),
+                    _quickAction(Icons.sms_outlined, 'رسالة',
+                        () => widget.onSms(number)),
+                    _quickAction(Icons.chat_outlined, 'واتساب',
+                        () => widget.onWhatsapp(number)),
+                    _quickAction(Icons.copy_all_outlined, 'نسخ',
+                        () => widget.onCopy(number)),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text('الاسم',
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: dark ? const Color(0xFF9CA3AF) : kMuted)),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _name,
+                  decoration: InputDecoration(
+                    hintText: 'الاسم',
+                    filled: true,
+                    fillColor: dark ? kDarkField : kField,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: BorderSide.none,
+                    ),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 12),
+                  ),
+                  style: const TextStyle(fontSize: 14),
+                  onChanged: (_) => setState(() {}),
+                ),
+                const SizedBox(height: 14),
+                Text('الأرقام',
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: dark ? const Color(0xFF9CA3AF) : kMuted)),
+                const SizedBox(height: 6),
+                for (var i = 0; i < _numbers.length; i++) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _numbers[i],
+                          keyboardType: TextInputType.phone,
+                          decoration: InputDecoration(
+                            hintText: 'الرقم',
+                            filled: true,
+                            fillColor: dark ? kDarkField : kField,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: BorderSide.none,
+                            ),
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 12),
+                          ),
+                          style: const TextStyle(fontSize: 14),
+                        ),
+                      ),
+                      if (_numbers.length > 1)
+                        IconButton(
+                          onPressed: () => _removeNumber(i),
+                          icon: const Icon(Icons.close, size: 18),
+                          color: kMuted,
+                          tooltip: 'شيل الرقم',
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: _addNumber,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('رقم تاني'),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text('مكان التخزين',
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: dark ? const Color(0xFF9CA3AF) : kMuted)),
+                const SizedBox(height: 6),
+                InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: _accountSheet,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: dark ? kDarkField : kField,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.folder_outlined,
+                            size: 18, color: dark ? kBlueLight : kBlue),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _target == null
+                                ? widget.row.accountLabel
+                                : accountLabelOf(_target!.type, _target!.name),
+                            style: const TextStyle(fontSize: 13.5),
+                          ),
+                        ),
+                        Text('تغيير',
+                            style: TextStyle(
+                                fontSize: 12,
+                                color: dark ? kBlueLight : kBlue)),
+                      ],
+                    ),
+                  ),
+                ),
+                if (_status.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(_status,
+                      style: const TextStyle(fontSize: 12, color: kRed)),
+                ],
+              ],
+            ),
+      bottomNavigationBar: Container(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+        decoration: BoxDecoration(
+          color: dark ? kDarkSurface : const Color(0xFFF8FAFC),
+          border: Border(
+            top: BorderSide(
+              color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5),
+            ),
+          ),
+        ),
+        child: SizedBox(
+          width: double.infinity,
+          child: FilledButton(
+            onPressed: _loading ? null : _save,
+            child: const Text('حفظ'),
+          ),
+        ),
       ),
     );
   }
