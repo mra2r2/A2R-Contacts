@@ -23,7 +23,7 @@ jobs:
         id: files
         run: |
           missing=0
-          for f in main.dart keystore.b64; do
+          for f in main.dart; do
             if [ ! -f "$f" ]; then
               echo "missing: $f"
               missing=1
@@ -120,14 +120,17 @@ jobs:
 
       - name: Signing key
         if: steps.files.outputs.ready == 'true'
-        run: base64 -d keystore.b64 > keystore.jks
+        run: |
+          printf '%s' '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' | base64 -d > keystore.jks
 
       - name: Version
         id: v
         if: steps.files.outputs.ready == 'true'
         run: |
-          echo "version=1.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-          echo "building 1.0.${{ github.run_number }} (${{ github.run_number }})"
+          N=${{ github.run_number }}
+          echo "version=1.0.$N" >> "$GITHUB_OUTPUT"
+          echo "code=$((N + 100))" >> "$GITHUB_OUTPUT"
+          echo "building 1.0.$N code $((N + 100))"
 
       - name: Build
         if: steps.files.outputs.ready == 'true'
@@ -135,7 +138,7 @@ jobs:
           flutter pub get
           flutter build apk --release \
             --build-name=${{ steps.v.outputs.version }} \
-            --build-number=${{ github.run_number + 100 }} \
+            --build-number=${{ steps.v.outputs.code }} \
             --dart-define=APP_VERSION=${{ steps.v.outputs.version }}
 
       - name: Release
