@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:flutter/foundation.dart';
@@ -124,6 +123,7 @@ class CRow {
   final String accountLabel;
   final String accountType;
   final String accountName;
+  final Uint8List? photo;
 
   const CRow({
     required this.contactId,
@@ -132,6 +132,7 @@ class CRow {
     required this.accountLabel,
     required this.accountType,
     required this.accountName,
+    this.photo,
   });
 
   String get key => '$contactId|$number';
@@ -144,9 +145,25 @@ class Entry {
   const Entry.row(this.row) : header = null;
 }
 
+String simLabel(String name) {
+  final raw = name.trim();
+  if (raw.isEmpty) return 'شريحة';
+  final lower = raw.toLowerCase();
+  final digitsOnly = RegExp(r'^[0-9]+$').hasMatch(raw);
+  // ICCID (long number) is what some phones store as the SIM account name.
+  if (digitsOnly && raw.length >= 8) return 'شريحة';
+  final num = RegExp(r'[0-9]+').firstMatch(raw);
+  if (lower.contains('sim') || lower.contains('شريحة')) {
+    if (num != null) return 'شريحة ${num.group(0)}';
+    return 'شريحة';
+  }
+  if (digitsOnly) return 'شريحة $raw';
+  return 'شريحة · $raw';
+}
+
 String accountLabelOf(String type, String name) {
   final t = type.toLowerCase();
-  if (t.contains('sim')) return 'الشريحة';
+  if (t.contains('sim')) return simLabel(name);
   if (t == 'com.google') return name.isEmpty ? 'Google' : 'Google · $name';
   if (t.contains('whatsapp')) return 'WhatsApp';
   if (t.contains('local') || t.contains('device') || t.contains('phone')) {
@@ -183,6 +200,16 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
       label = accountLabelOf(type, accName);
     }
     final phones = (map['phones'] as List?) ?? const [];
+    Uint8List? photo;
+    final photoMap = map['photo'] as Map?;
+    if (photoMap != null) {
+      final thumb = photoMap['thumbnail'] as String?;
+      if (thumb != null && thumb.isNotEmpty) {
+        try {
+          photo = base64Decode(thumb);
+        } catch (_) {}
+      }
+    }
     if (phones.isEmpty) {
       rows.add(CRow(
         contactId: id,
@@ -191,6 +218,7 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
         accountLabel: label,
         accountType: type,
         accountName: accName,
+        photo: photo,
       ));
       continue;
     }
@@ -203,6 +231,7 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
         accountLabel: label,
         accountType: type,
         accountName: accName,
+        photo: photo,
       ));
     }
   }
@@ -249,6 +278,68 @@ bool _isNewer(String latest, String current) {
   }
   return false;
 }
+
+// ---------------------------------------------------------------- الشرائح
+
+class SimInfo {
+  final int slot;
+  final String displayName;
+  final String carrier;
+  final String? iccId;
+  final String? number;
+
+  const SimInfo({
+    required this.slot,
+    this.displayName = '',
+    this.carrier = '',
+    this.iccId,
+    this.number,
+  });
+}
+
+const MethodChannel kSimChannel = MethodChannel('a2r/sim_info');
+
+String _clean(dynamic value) => ((value as String?) ?? '').trim();
+
+Future<List<SimInfo>> loadSims() async {
+  try {
+    final status = await ph.Permission.phone.request();
+    if (!status.isGranted && !status.isLimited) return const [];
+  } catch (_) {
+    return const [];
+  }
+  try {
+    final list = await kSimChannel.invokeMethod<List>('list');
+    if (list == null) return const [];
+    final sims = <SimInfo>[];
+    for (final item in list) {
+      if (item is! Map) continue;
+      final icc = _clean(item['iccId']);
+      sims.add(SimInfo(
+        slot: (item['slot'] as num?)?.toInt() ?? sims.length,
+        displayName: _clean(item['displayName']),
+        carrier: _clean(item['carrierName']),
+        iccId: icc.isEmpty ? null : icc,
+        number: _clean(item['number']),
+      ));
+    }
+    sims.sort((a, b) => a.slot.compareTo(b.slot));
+    return sims;
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// رقم الشريحة (slot) زي «SIM 1» و«SIM 2»، وبيتضاف الاسم لو المستخدم سمّى الشريحة.
+String simTitle(SimInfo sim, int index) {
+  final slot = sim.slot >= 0 ? sim.slot + 1 : index + 1;
+  final custom = sim.displayName;
+  if (custom.isNotEmpty && custom.toLowerCase() != sim.carrier.toLowerCase()) {
+    return 'SIM $slot · $custom';
+  }
+  return 'SIM $slot';
+}
+
 
 Future<UpdateInfo?> checkForUpdate(String current) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
@@ -384,6 +475,8 @@ class _HomePageState extends State<HomePage> {
   UpdateInfo? _update;
   String? _lastBackup;
   bool _busy = false;
+  List<SimInfo> _sims = const [];
+  bool _simNeedsPermission = false;
 
   bool get _dark => themeNotifier.value == ThemeMode.dark;
 
@@ -438,9 +531,17 @@ class _HomePageState extends State<HomePage> {
       final contacts = await FlutterContacts.getAll(properties: {
         ContactProperty.name,
         ContactProperty.phone,
+        ContactProperty.photoThumbnail,
       });
       final raw = contacts.map((c) => c.toJson()).toList();
-      final rows = await compute(buildRowsFromJson, raw);
+      var rows = await compute(buildRowsFromJson, raw);
+      final hasSim =
+          rows.any((r) => r.accountType.toLowerCase().contains('sim'));
+      if (hasSim) {
+        if (_sims.isEmpty) _sims = await loadSims();
+        _simNeedsPermission = _sims.isEmpty;
+        if (_sims.isNotEmpty) rows = rows.map(_withSimLabel).toList();
+      }
       if (!mounted) return;
       final counts = <String, int>{};
       for (final row in rows) {
@@ -458,7 +559,9 @@ class _HomePageState extends State<HomePage> {
         if (rows.isEmpty) {
           _status = 'مفيش جهات اتصال على الجهاز.';
         } else {
-          _status = 'اضغط على أي اسم للخيارات · علّم من المربع عشان تحدد';
+          _status = _simNeedsPermission
+              ? 'الأسماء اللي على الشريحة ظاهرة، ومحتاج إذن الهاتف عشان يعرف رقم الشريحة'
+              : 'اضغط على أي اسم للخيارات · علّم من المربع عشان تحدد';
         }
         _applyFilter();
       });
@@ -511,7 +614,8 @@ class _HomePageState extends State<HomePage> {
     } else {
       String last = '';
       for (final row in list) {
-        final label = _sortMode == 2 ? row.accountLabel : groupLetter(row.name);
+        final label =
+            _sortMode == 2 ? row.accountLabel : groupLetter(_title(row));
         if (label != last) {
           entries.add(Entry.header(label));
           last = label;
@@ -562,8 +666,9 @@ class _HomePageState extends State<HomePage> {
     for (final row in rows) {
       buffer.writeln('BEGIN:VCARD');
       buffer.writeln('VERSION:3.0');
-      buffer.writeln('N:${esc(row.name)};;;;');
-      buffer.writeln('FN:${esc(row.name)}');
+      buffer.writeln('N:${esc(_unnamed(row) ? '' : row.name)};;;;');
+      buffer.writeln(
+          'FN:${esc(_unnamed(row) ? row.number : row.name)}');
       if (row.number.isNotEmpty) {
         buffer.writeln('TEL;TYPE=CELL:${esc(row.number)}');
       }
@@ -606,15 +711,62 @@ class _HomePageState extends State<HomePage> {
     }
     final contacts = rows.map((r) => r.contactId).toSet().length;
     final extra = contacts < rows.length
-        ? '\nأي رقم تاني على نفس الجهة هيتحذف معاها.'
+        ? ' أي رقم تاني على نفس الجهة هيتحذف معاها.'
         : '';
+    final dark = _dark;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('حذف ${rows.length} رقم'),
-        content: Text(
-            'هيتحذف ${rows.length} رقم من $contacts جهة اتصال.$extra\n'
-            'هتتعمل نسخة vCard قبل الحذف، وتقدر ترجعهم بزرار تراجع.'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'هيتحذف ${rows.length} رقم من $contacts جهة اتصال.$extra\n'
+                'هتتعمل نسخة vCard قبل الحذف، وتقدر ترجعهم بزرار تراجع.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: dark ? const Color(0xFF9CA3AF) : kMuted,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: rows.length,
+                  itemBuilder: (context, index) {
+                    final row = rows[index];
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 8),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        color: dark ? kDarkBg : const Color(0xFFF8FAFC),
+                        border: Border.all(
+                            color: dark
+                                ? const Color(0xFF1F2937)
+                                : const Color(0xFFE8EDF5)),
+                      ),
+                      child: Text(
+                        _describe(row),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: dark ? Colors.white : const Color(0xFF111827),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -730,13 +882,43 @@ class _HomePageState extends State<HomePage> {
       setState(() => _status = 'مفيش أرقام مكررة.');
       return;
     }
+    final dark = _dark;
+    final pairs = <List<CRow>>[];
+    for (final group in groups.values) {
+      if (group.length < 2) continue;
+      final keep = group.first;
+      for (final victim in group.skip(1)) {
+        if (victims.contains(victim)) pairs.add([victim, keep]);
+      }
+    }
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('حذف ${victims.length} مكرر'),
-        content: Text('هيتحذف ${victims.length} جهة اتصال مكررة، '
-            'وهيفضل ${_all.length - victims.length} اسم.\n'
-            'هتتعمل نسخة vCard قبل الحذف.'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'كل واحدة هتتحذف وجنبها اللي هيفضل. مش هيتحذف حاجة قبل ما تدوس احذف.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: dark ? const Color(0xFF9CA3AF) : kMuted,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: pairs.length,
+                  itemBuilder: (context, index) => _duplicateCard(pairs[index]),
+                ),
+              ),
+            ],
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -744,12 +926,63 @@ class _HomePageState extends State<HomePage> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('احذف', style: TextStyle(color: kRed)),
+            child: Text('احذف ${victims.length}',
+                style: const TextStyle(color: kRed)),
           ),
         ],
       ),
     );
     if (ok == true) await _doDelete(victims);
+  }
+
+  Widget _duplicateCard(List<CRow> pair) {
+    final dark = _dark;
+    final victim = pair[0];
+    final keep = pair[1];
+    Widget line(String label, CRow row, Color color) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label,
+              style: TextStyle(
+                  fontSize: 10.5, fontWeight: FontWeight.w700, color: color)),
+          const SizedBox(height: 2),
+          Text(
+            _describe(row),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12.5,
+              color: dark ? Colors.white : const Color(0xFF111827),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: dark ? kDarkBg : const Color(0xFFF8FAFC),
+        border: Border.all(
+            color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          line('هيتشال', victim, dark ? const Color(0xFFFCA5A5) : kRed),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Divider(
+                height: 1,
+                color: dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5)),
+          ),
+          line('هيفضل', keep, dark ? const Color(0xFF86EFAC) : const Color(0xFF15803D)),
+        ],
+      ),
+    );
   }
 
   int _rank(String type) {
@@ -786,7 +1019,7 @@ class _HomePageState extends State<HomePage> {
     final which = await showDialog<int>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: Text('${row.name}\n${row.number} · ${row.accountLabel}'),
+        title: Text('${_title(row)}\n${row.number} · ${row.accountLabel}'),
         children: [
           for (var i = 0; i < items.length; i++)
             SimpleDialogOption(
@@ -924,7 +1157,7 @@ class _HomePageState extends State<HomePage> {
     final source = await showDialog<String>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: Text('صورة لـ ${row.name}'),
+        title: Text('صورة لـ ${_title(row)}'),
         children: [
           SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 'gallery'),
@@ -953,7 +1186,7 @@ class _HomePageState extends State<HomePage> {
       await FlutterContacts.update(
         contact.copyWith(photo: Photo(fullSize: Uint8List.fromList(bytes))),
       );
-      setState(() => _status = 'اتحطت الصورة على ${row.name}');
+      setState(() => _status = 'اتحطت الصورة على ${_title(row)}');
       await _load(showSpinner: false);
     } catch (e) {
       setState(() => _status = 'مش عارف يحط الصورة: $e');
@@ -979,7 +1212,7 @@ class _HomePageState extends State<HomePage> {
     final picked = await showDialog<Account>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: Text('${row.name} · ${row.number}'),
+        title: Text(_describe(row)),
         children: [
           for (final account in options)
             SimpleDialogOption(
@@ -997,7 +1230,7 @@ class _HomePageState extends State<HomePage> {
       final contact = await _fetchFull(row.contactId);
       if (contact == null) throw 'الجهة مش موجودة';
       final moved = Contact(
-        name: contact.name ?? Name(first: row.name),
+        name: contact.name ?? Name(first: _title(row)),
         phones: contact.phones.isEmpty
             ? [Phone(number: row.number)]
             : contact.phones,
@@ -1171,18 +1404,146 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  static const List<Color> _avatarColors = [
+    Color(0xFF1D4ED8),
+    Color(0xFF0F766E),
+    Color(0xFFB45309),
+    Color(0xFF7C3AED),
+    Color(0xFFBE123C),
+    Color(0xFF0369A1),
+    Color(0xFF4D7C0F),
+  ];
+
+  Color _avatarColor(String name) {
+    if (name.isEmpty) return _avatarColors.first;
+    var hash = 0;
+    for (final unit in name.codeUnits) {
+      hash = (hash * 31 + unit) & 0x7fffffff;
+    }
+    return _avatarColors[hash % _avatarColors.length];
+  }
+
+  Color _accountColor(String type) {
+    final t = type.toLowerCase();
+    if (t.contains('sim')) return const Color(0xFFB45309);
+    if (t == 'com.google') return const Color(0xFF1D4ED8);
+    if (t.contains('whatsapp')) return const Color(0xFF15803D);
+    if (t.isEmpty || t.contains('local') || t.contains('device')) {
+      return const Color(0xFF475569);
+    }
+    return const Color(0xFF7C3AED);
+  }
+
+  Widget _avatar(CRow row) {
+    final dark = _dark;
+    if (row.photo != null && row.photo!.isNotEmpty) {
+      return CircleAvatar(radius: 21, backgroundImage: MemoryImage(row.photo!));
+    }
+    final letter = _unnamed(row)
+        ? '#'
+        : row.name.trim().characters.first;
+    final color = _avatarColor(_title(row));
+    return CircleAvatar(
+      radius: 21,
+      backgroundColor: color.withValues(alpha: dark ? 0.32 : 0.14),
+      child: Text(
+        letter,
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.bold,
+          color: dark ? Color.lerp(color, Colors.white, 0.45) : color,
+        ),
+      ),
+    );
+  }
+
+  Widget _accountChip(CRow row) {
+    final dark = _dark;
+    final base = _accountColor(row.accountType);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: base.withValues(alpha: dark ? 0.24 : 0.10),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        row.accountLabel,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          color: dark ? Color.lerp(base, Colors.white, 0.55) : base,
+        ),
+      ),
+    );
+  }
+
+  String _simLabelOf(CRow row) {
+    if (_sims.isEmpty) return row.accountLabel;
+    final account = row.accountName.trim();
+    for (var i = 0; i < _sims.length; i++) {
+      final icc = _sims[i].iccId;
+      if (icc != null && account.isNotEmpty && account.contains(icc)) {
+        return simTitle(_sims[i], i);
+      }
+    }
+    final match = RegExp(r'[0-9]+').firstMatch(account);
+    final wanted = match == null ? null : int.tryParse(match.group(0)!);
+    if (wanted != null) {
+      for (var i = 0; i < _sims.length; i++) {
+        final slot = _sims[i].slot >= 0 ? _sims[i].slot + 1 : i + 1;
+        if (slot == wanted) return simTitle(_sims[i], i);
+      }
+    }
+    if (_sims.length == 1) return simTitle(_sims[0], 0);
+    return row.accountLabel;
+  }
+
+  CRow _withSimLabel(CRow row) {
+    if (!row.accountType.toLowerCase().contains('sim')) return row;
+    final label = _simLabelOf(row);
+    if (label == row.accountLabel) return row;
+    return CRow(
+      contactId: row.contactId,
+      name: row.name,
+      number: row.number,
+      accountLabel: label,
+      accountType: row.accountType,
+      accountName: row.accountName,
+      photo: row.photo,
+    );
+  }
+
+  bool _unnamed(CRow row) {
+    final name = row.name.trim();
+    return name.isEmpty || name == 'بدون اسم';
+  }
+
+  String _title(CRow row) {
+    if (!_unnamed(row)) return row.name;
+    return row.number.isNotEmpty ? row.number : 'بدون اسم';
+  }
+
+  String _describe(CRow row) {
+    final number = row.number.isEmpty ? 'بدون رقم' : row.number;
+    if (_unnamed(row)) return 'بدون اسم · $number · ${row.accountLabel}';
+    return '${row.name} · ${row.accountLabel} · $number';
+  }
+
   Widget _buildEntry(Entry entry) {
+    final dark = _dark;
     if (entry.header != null) {
       return Container(
         width: double.infinity,
-        color: _dark ? kDarkSurface : const Color(0xFFF8FAFC),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        color: dark ? kDarkBg : const Color(0xFFF8FAFC),
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
         child: Text(
           entry.header!,
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.bold,
-            color: _dark ? kBlueLight : kBlue,
+            color: dark ? kBlueLight : kBlue,
           ),
         ),
       );
@@ -1190,46 +1551,150 @@ class _HomePageState extends State<HomePage> {
     final row = entry.row!;
     final selected = _selected.contains(row.key);
     final isDuplicate = (_duplicates[duplicateKey(row.number)] ?? 0) > 1;
-    final subtitle = [
-      if (row.number.isNotEmpty) row.number,
-      row.accountLabel,
-      if (isDuplicate) 'مكرر',
-    ].join(' · ');
-    return InkWell(
-      onTap: () => _showActions(row),
-      onLongPress: () => _toggle(row),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(
-          children: [
-            Checkbox(
-              value: selected,
-              onChanged: (_) => _toggle(row),
-              visualDensity: VisualDensity.compact,
+    final borderColor = selected
+        ? (dark ? kBlueLight : kBlue)
+        : (dark ? const Color(0xFF1F2937) : const Color(0xFFE8EDF5));
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 3, 10, 3),
+      child: Material(
+        color: selected
+            ? (dark ? const Color(0xFF16233F) : const Color(0xFFF5F8FF))
+            : (dark ? kDarkSurface : Colors.white),
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => _showActions(row),
+          onLongPress: () => _toggle(row),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: borderColor, width: selected ? 1.4 : 1),
             ),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    row.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold,
-                    ),
+            padding: const EdgeInsets.fromLTRB(10, 9, 4, 9),
+            child: Row(
+              children: [
+                _avatar(row),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _title(row),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: dark
+                                    ? Colors.white
+                                    : const Color(0xFF111827),
+                              ),
+                            ),
+                          ),
+                          if (isDuplicate)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: dark
+                                    ? const Color(0xFF4C1D1D)
+                                    : const Color(0xFFFEE2E2),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                'مكرر',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: dark
+                                      ? const Color(0xFFFCA5A5)
+                                      : kRed,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (!_unnamed(row) && row.number.isNotEmpty)
+                            Text(
+                              row.number,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: dark
+                                    ? const Color(0xFF9CA3AF)
+                                    : kMuted,
+                              ),
+                            ),
+                          _accountChip(row),
+                          if (_unnamed(row) && row.number.isNotEmpty)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: dark
+                                    ? const Color(0xFF3F2D12)
+                                    : const Color(0xFFFFF7ED),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                'بدون اسم',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: dark
+                                      ? const Color(0xFFFCD34D)
+                                      : const Color(0xFF92400E),
+                                ),
+                              ),
+                            ),
+                          if (_unnamed(row))
+                            InkWell(
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: _busy ? null : () => _rename(row),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 4, vertical: 2),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.edit,
+                                        size: 12,
+                                        color: dark ? kBlueLight : kBlue),
+                                    const SizedBox(width: 3),
+                                    Text(
+                                      'سمّيه',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: dark ? kBlueLight : kBlue,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12, color: kMuted),
-                  ),
-                ],
-              ),
+                ),
+                Checkbox(
+                  value: selected,
+                  onChanged: (_) => _toggle(row),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -1324,9 +1789,25 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6),
+            padding: const EdgeInsets.fromLTRB(14, 2, 8, 2),
             child: Row(
               children: [
+                Text(
+                  '${_all.length} اسم',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: dark ? Colors.white : const Color(0xFF111827),
+                  ),
+                ),
+                if (_shown.length != _all.length) ...[
+                  const SizedBox(width: 6),
+                  Text(
+                    '· ${_shown.length} ظاهر',
+                    style: const TextStyle(fontSize: 11, color: kMuted),
+                  ),
+                ],
+                const Spacer(),
                 TextButton(
                   onPressed: _toggleAllFiltered,
                   child: Text(
@@ -1334,25 +1815,9 @@ class _HomePageState extends State<HomePage> {
                             _shown.every((r) => _selected.contains(r.key))
                         ? 'إلغاء التحديد'
                         : 'تحديد الكل',
-                    style: TextStyle(fontSize: 13, color: kBlue),
-                  ),
-                ),
-                Expanded(
-                  child: Text(
-                    _shown.length == _all.length
-                        ? '${_all.length}'
-                        : '${_shown.length} من ${_all.length}',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 12, color: kMuted),
-                  ),
-                ),
-                TextButton(
-                  onPressed: _busy ? null : _confirmDelete,
-                  child: Text(
-                    _selected.isEmpty ? 'حذف' : 'حذف (${_selected.length})',
                     style: TextStyle(
-                      fontSize: 13,
-                      color: _selected.isEmpty ? kMuted : kRed,
+                      fontSize: 12,
+                      color: dark ? kBlueLight : kBlue,
                     ),
                   ),
                 ),
@@ -1416,6 +1881,50 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           ),
+          if (_selected.isNotEmpty)
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 8, 10, 8),
+              decoration: BoxDecoration(
+                color: dark ? kDarkSurface : const Color(0xFFF8FAFC),
+                border: Border(
+                  top: BorderSide(
+                    color: dark
+                        ? const Color(0xFF1F2937)
+                        : const Color(0xFFE8EDF5),
+                  ),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${_selected.length} محدد',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: dark ? Colors.white : const Color(0xFF111827),
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() => _selected.clear()),
+                    child: const Text('إلغاء'),
+                  ),
+                  const SizedBox(width: 4),
+                  FilledButton.tonal(
+                    onPressed: _busy ? null : _confirmDelete,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: dark
+                          ? const Color(0xFF4C1D1D)
+                          : const Color(0xFFFEE2E2),
+                      foregroundColor:
+                          dark ? const Color(0xFFFCA5A5) : kRed,
+                    ),
+                    child: Text('حذف (${_selected.length})'),
+                  ),
+                ],
+              ),
+            ),
           if (_lastDeleted.isNotEmpty)
             Container(
               color: dark ? const Color(0xFF3F2D12) : const Color(0xFFFFF7ED),
