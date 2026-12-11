@@ -63,8 +63,16 @@ jobs:
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's#<application#<uses-permission android:name="android.permission.READ_CONTACTS"/>\n    <uses-permission android:name="android.permission.WRITE_CONTACTS"/>\n    <uses-permission android:name="android.permission.CALL_PHONE"/>\n    <application#' $M
           sed -i 's#<queries>#<queries>\n        <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="https"/></intent>\n        <intent><action android:name="android.intent.action.SENDTO"/><data android:scheme="smsto"/></intent>\n        <intent><action android:name="android.intent.action.DIAL"/><data android:scheme="tel"/></intent>#' $M
-          sed -i 's/android:label="a2r_contacts"/android:label="A2R Contacts"/' $M
-          python3 -c 'import re;p='android/app/build.gradle.kts';s=open(p).read();s=s.replace('namespace = "com.a2r.a2r_contacts"','namespace = "com.a2r.names"');s=s.replace('applicationId = "com.a2r.a2r_contacts"','applicationId = "com.a2r.names"');block='    signingConfigs {\n        create("release") {\n            storeFile = file("../../keystore.jks")\n            storePassword = "a2rcontacts"\n            keyAlias = "a2r"\n            keyPassword = "a2rcontacts"\n        }\n    }\n\n';s=s.replace('    buildTypes {', block+'    buildTypes {',1) if 'create("release")' not in s else s;s=s.replace('signingConfig = signingConfigs.getByName("debug")','signingConfig = signingConfigs.getByName("release")');open(p,'w').write(s)'
+          sed -i 's#android:label="a2r_contacts"#android:label="A2R Contacts"#' $M
+          G=android/app/build.gradle.kts
+          sed -i 's#namespace = "com.a2r.a2r_contacts"#namespace = "com.a2r.names"#' $G
+          sed -i 's#applicationId = "com.a2r.a2r_contacts"#applicationId = "com.a2r.names"#' $G
+          sed -i 's#signingConfig = signingConfigs.getByName("debug")#signingConfig = signingConfigs.getByName("release")#' $G
+          sed -i 's#^    buildTypes {#    signingConfigs {\n        create("release") {\n            storeFile = file("../../keystore.jks")\n            storePassword = "a2rcontacts"\n            keyAlias = "a2r"\n            keyPassword = "a2rcontacts"\n        }\n    }\n\n    buildTypes {#' $G
+          grep -q 'READ_CONTACTS' $M
+          grep -q 'A2R Contacts' $M
+          grep -q 'com.a2r.names' $G
+          grep -q 'create("release")' $G
 
       - name: Icon
         if: steps.files.outputs.ready == 'true'
