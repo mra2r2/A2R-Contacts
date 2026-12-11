@@ -1,0 +1,1580 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:android_intent_plus/android_intent.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_contacts/flutter_contacts.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart' as ph;
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+const String kVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'dev');
+
+final ValueNotifier<ThemeMode> themeNotifier = ValueNotifier(ThemeMode.light);
+late SharedPreferences prefs;
+
+// ---------------------------------------------------------------- ألوان
+
+const Color kInk = Color(0xFF0F172A);
+const Color kBlue = Color(0xFF1D4ED8);
+const Color kBlueLight = Color(0xFF93C5FD);
+const Color kField = Color(0xFFF1F5F9);
+const Color kMuted = Color(0xFF6B7280);
+const Color kRed = Color(0xFFB91C1C);
+const Color kDarkBg = Color(0xFF0B1220);
+const Color kDarkSurface = Color(0xFF111827);
+const Color kDarkField = Color(0xFF1F2937);
+
+ThemeData buildTheme(bool dark) {
+  final scheme = ColorScheme.fromSeed(
+    seedColor: kBlue,
+    brightness: dark ? Brightness.dark : Brightness.light,
+  );
+  return ThemeData(
+    useMaterial3: true,
+    colorScheme: scheme,
+    scaffoldBackgroundColor: dark ? kDarkBg : Colors.white,
+    appBarTheme: AppBarTheme(
+      backgroundColor: dark ? kDarkSurface : kInk,
+      foregroundColor: Colors.white,
+      elevation: 0,
+      centerTitle: false,
+      titleTextStyle: const TextStyle(
+        color: Colors.white,
+        fontSize: 17,
+        fontWeight: FontWeight.bold,
+      ),
+    ),
+    listTileTheme: ListTileThemeData(
+      dense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+    ),
+    visualDensity: VisualDensity.compact,
+  );
+}
+
+// ---------------------------------------------------------------- موديل
+
+class CRow {
+  final String contactId;
+  final String name;
+  final String number;
+  final String accountLabel;
+  final String accountType;
+  final String accountName;
+
+  const CRow({
+    required this.contactId,
+    required this.name,
+    required this.number,
+    required this.accountLabel,
+    required this.accountType,
+    required this.accountName,
+  });
+
+  String get key => '$contactId|$number';
+}
+
+class Entry {
+  final String? header;
+  final CRow? row;
+  const Entry.header(this.header) : row = null;
+  const Entry.row(this.row) : header = null;
+}
+
+String accountLabelOf(String type, String name) {
+  final t = type.toLowerCase();
+  if (t.contains('sim')) return 'الشريحة';
+  if (t == 'com.google') return name.isEmpty ? 'Google' : 'Google · $name';
+  if (t.contains('whatsapp')) return 'WhatsApp';
+  if (t.contains('local') || t.contains('device') || t.contains('phone')) {
+    return 'الجهاز';
+  }
+  if (t.contains('exchange') || t.contains('outlook') || t.contains('eas')) {
+    return name.isEmpty ? 'Exchange' : 'Exchange · $name';
+  }
+  return name.isEmpty ? type : name;
+}
+
+String? duplicateKey(String number) {
+  final digits = number.replaceAll(RegExp(r'[^0-9]'), '');
+  if (digits.length >= 9) return digits.substring(digits.length - 9);
+  if (digits.length >= 7) return digits;
+  return null;
+}
+
+List<CRow> buildRowsFromJson(List<dynamic> raw) {
+  final rows = <CRow>[];
+  for (final item in raw) {
+    final map = item as Map;
+    final id = (map['id'] as String?) ?? '';
+    if (id.isEmpty) continue;
+    final name = ((map['displayName'] as String?) ?? '').trim();
+    final accounts = ((map['metadata'] as Map?)?['accounts'] as List?) ?? const [];
+    String label = 'الجهاز';
+    String type = '';
+    String accName = '';
+    if (accounts.isNotEmpty) {
+      final a = accounts.first as Map;
+      type = (a['type'] as String?) ?? '';
+      accName = (a['name'] as String?) ?? '';
+      label = accountLabelOf(type, accName);
+    }
+    final phones = (map['phones'] as List?) ?? const [];
+    if (phones.isEmpty) {
+      rows.add(CRow(
+        contactId: id,
+        name: name.isEmpty ? 'بدون اسم' : name,
+        number: '',
+        accountLabel: label,
+        accountType: type,
+        accountName: accName,
+      ));
+      continue;
+    }
+    for (final p in phones) {
+      final number = ((p as Map)['number'] as String?) ?? '';
+      rows.add(CRow(
+        contactId: id,
+        name: name.isEmpty ? 'بدون اسم' : name,
+        number: number,
+        accountLabel: label,
+        accountType: type,
+        accountName: accName,
+      ));
+    }
+  }
+  rows.sort((a, b) {
+    final byName = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    if (byName != 0) return byName;
+    return a.number.compareTo(b.number);
+  });
+  return rows;
+}
+
+String groupLetter(String name) {
+  if (name.trim().isEmpty) return '#';
+  final first = name.trim().characters.first;
+  const map = {
+    'أ': 'ا',
+    'إ': 'ا',
+    'آ': 'ا',
+    'ٱ': 'ا',
+    'ة': 'ه',
+    'ى': 'ي',
+    'ئ': 'ي',
+    'ؤ': 'و',
+  };
+  final normalized = map[first] ?? first;
+  return RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(normalized) ? normalized : '#';
+}
+
+// ---------------------------------------------------------------- تحديث
+
+class UpdateInfo {
+  final String version;
+  final String apkUrl;
+  const UpdateInfo(this.version, this.apkUrl);
+}
+
+bool _isNewer(String latest, String current) {
+  final a = latest.split('.').where((e) => e.isNotEmpty).map(int.tryParse).toList();
+  final b = current.split('.').where((e) => e.isNotEmpty).map(int.tryParse).toList();
+  for (var i = 0; i < 4; i++) {
+    final x = i < a.length ? (a[i] ?? 0) : 0;
+    final y = i < b.length ? (b[i] ?? 0) : 0;
+    if (x != y) return x > y;
+  }
+  return false;
+}
+
+Future<UpdateInfo?> checkForUpdate(String current) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+  try {
+    final request = await client.getUrl(Uri.parse(
+        'https://api.github.com/repos/mra2r2/A2R-Contacts/releases/latest'));
+    request.headers.set('User-Agent', 'A2R-Contacts');
+    request.headers.set('Accept', 'application/vnd.github+json');
+    final response = await request.close();
+    if (response.statusCode != 200) return null;
+    final body = await response.transform(utf8.decoder).join();
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    final tag = (map['tag_name'] as String? ?? '').trim();
+    if (tag.isEmpty) return null;
+    final assets = (map['assets'] as List?) ?? const [];
+    String? apk;
+    for (final asset in assets) {
+      final item = asset as Map;
+      final name = (item['name'] as String? ?? '');
+      if (name.toLowerCase().endsWith('.apk')) {
+        apk = item['browser_download_url'] as String?;
+        break;
+      }
+    }
+    if (apk == null) return null;
+    final latest = tag.replaceAll(RegExp(r'[^0-9.]'), '');
+    if (_isNewer(latest, current)) return UpdateInfo(tag, apk);
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+// ---------------------------------------------------------------- التطبيق
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  prefs = await SharedPreferences.getInstance();
+  themeNotifier.value =
+      (prefs.getBool('dark') ?? false) ? ThemeMode.dark : ThemeMode.light;
+  runApp(const A2RApp());
+}
+
+class A2RApp extends StatelessWidget {
+  const A2RApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: themeNotifier,
+      builder: (context, mode, _) {
+        return MaterialApp(
+          title: 'A2R Contacts',
+          debugShowCheckedModeBanner: false,
+          theme: buildTheme(false),
+          darkTheme: buildTheme(true),
+          themeMode: mode,
+          builder: (context, child) {
+            return Directionality(
+              textDirection: TextDirection.rtl,
+              child: child ?? const SizedBox.shrink(),
+            );
+          },
+          home: const HomePage(),
+        );
+      },
+    );
+  }
+}
+
+// ---------------------------------------------------------------- الرئيسية
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  List<CRow> _all = [];
+  List<CRow> _shown = [];
+  List<Entry> _entries = [];
+  final Set<String> _selected = {};
+  Map<String, int> _duplicates = {};
+  final TextEditingController _searchCtrl = TextEditingController();
+  String? _accountFilter;
+  bool _dupOnly = false;
+  int _sortMode = 0;
+  bool _loading = false;
+  bool _loadedOnce = false;
+  String _status = '';
+  List<CRow> _lastDeleted = [];
+  UpdateInfo? _update;
+  String? _lastBackup;
+  bool _busy = false;
+
+  bool get _dark => themeNotifier.value == ThemeMode.dark;
+
+  @override
+  void initState() {
+    super.initState();
+    _sortMode = prefs.getInt('sort') ?? 0;
+    _searchCtrl.addListener(_applyFilter);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _start());
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<bool> _ensurePermission() async {
+    final status =
+        await FlutterContacts.permissions.request(PermissionType.readWrite);
+    return status == PermissionStatus.granted;
+  }
+
+  Future<void> _start() async {
+    if (_loadedOnce) {
+      await _load(showSpinner: false);
+      return;
+    }
+    unawaited(_checkUpdate());
+    final ok = await _ensurePermission();
+    if (!ok) {
+      if (!mounted) return;
+      setState(() => _status = 'من غير إذن جهات الاتصال مش هينفع نعرض حاجة.');
+      return;
+    }
+    await _load();
+  }
+
+  Future<void> _checkUpdate() async {
+    final info = await checkForUpdate(kVersion);
+    if (!mounted || info == null) return;
+    setState(() => _update = info);
+  }
+
+  Future<void> _load({bool showSpinner = true}) async {
+    if (_loading) return;
+    setState(() {
+      _loading = true;
+      if (showSpinner) _status = 'بيقرا الأسماء...';
+    });
+    try {
+      final contacts = await FlutterContacts.getAll(properties: {
+        ContactProperty.name,
+        ContactProperty.phone,
+      });
+      final raw = contacts.map((c) => c.toJson()).toList();
+      final rows = await compute(buildRowsFromJson, raw);
+      if (!mounted) return;
+      final counts = <String, int>{};
+      for (final row in rows) {
+        final key = duplicateKey(row.number);
+        if (key == null) continue;
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
+      final keys = rows.map((r) => r.key).toSet();
+      setState(() {
+        _all = rows;
+        _duplicates = counts;
+        _selected.retainAll(keys);
+        _loadedOnce = true;
+        _loading = false;
+        if (rows.isEmpty) {
+          _status = 'مفيش جهات اتصال على الجهاز.';
+        } else {
+          _status = 'اضغط على أي اسم للخيارات · علّم من المربع عشان تحدد';
+        }
+        _applyFilter();
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _status = 'حصل خطأ في قراءة جهات الاتصال: $e';
+      });
+    }
+  }
+
+  void _applyFilter() {
+    final query = _searchCtrl.text.trim();
+    var list = _all;
+    if (_accountFilter != null) {
+      list = list.where((r) => r.accountLabel == _accountFilter).toList();
+    }
+    if (_dupOnly) {
+      list = list
+          .where((r) => (_duplicates[duplicateKey(r.number)] ?? 0) > 1)
+          .toList();
+    }
+    if (query.isNotEmpty) {
+      final lower = query.toLowerCase();
+      final digits = query.replaceAll(RegExp(r'[^0-9]'), '');
+      list = list.where((r) {
+        if (r.name.toLowerCase().contains(lower)) return true;
+        if (digits.length >= 7) {
+          final key = duplicateKey(r.number);
+          return key != null &&
+              key.contains(digits.substring(digits.length >= 9 ? digits.length - 9 : 0));
+        }
+        if (digits.isEmpty) return false;
+        return r.number.replaceAll(RegExp(r'[^0-9]'), '').contains(digits);
+      }).toList();
+    }
+    if (_sortMode == 2) {
+      list = [...list]..sort((a, b) {
+          final byAcc = a.accountLabel.compareTo(b.accountLabel);
+          if (byAcc != 0) return byAcc;
+          return a.name.compareTo(b.name);
+        });
+    }
+    final entries = <Entry>[];
+    if (_sortMode == 0) {
+      for (final row in list) {
+        entries.add(Entry.row(row));
+      }
+    } else {
+      String last = '';
+      for (final row in list) {
+        final label = _sortMode == 2 ? row.accountLabel : groupLetter(row.name);
+        if (label != last) {
+          entries.add(Entry.header(label));
+          last = label;
+        }
+        entries.add(Entry.row(row));
+      }
+    }
+    setState(() {
+      _shown = list;
+      _entries = entries;
+    });
+  }
+
+  void _toggle(CRow row) {
+    setState(() {
+      if (!_selected.remove(row.key)) _selected.add(row.key);
+    });
+  }
+
+  void _toggleAllFiltered() {
+    final allSelected =
+        _shown.isNotEmpty && _shown.every((r) => _selected.contains(r.key));
+    setState(() {
+      if (allSelected) {
+        for (final row in _shown) {
+          _selected.remove(row.key);
+        }
+      } else {
+        for (final row in _shown) {
+          _selected.add(row.key);
+        }
+      }
+    });
+  }
+
+  List<CRow> get _selectedRows =>
+      _all.where((r) => _selected.contains(r.key)).toList();
+
+  // -------------------------------------------------------- النسخ الاحتياطي
+
+  String _vcard(List<CRow> rows) {
+    String esc(String v) => v
+        .replaceAll('\\', '\\\\')
+        .replaceAll(';', '\\;')
+        .replaceAll(',', '\\,')
+        .replaceAll('\n', '\\n');
+    final buffer = StringBuffer();
+    for (final row in rows) {
+      buffer.writeln('BEGIN:VCARD');
+      buffer.writeln('VERSION:3.0');
+      buffer.writeln('N:${esc(row.name)};;;;');
+      buffer.writeln('FN:${esc(row.name)}');
+      if (row.number.isNotEmpty) {
+        buffer.writeln('TEL;TYPE=CELL:${esc(row.number)}');
+      }
+      buffer.writeln('NOTE:${esc('الحساب: ${row.accountLabel}')}');
+      buffer.writeln('END:VCARD');
+    }
+    return buffer.toString();
+  }
+
+  Future<String?> _saveBackup(List<CRow> rows) async {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final stamp = DateTime.now()
+          .toIso8601String()
+          .replaceAll(':', '')
+          .replaceAll('-', '')
+          .split('.')
+          .first;
+      final file = File('${dir.path}/A2R-Contacts-$stamp.vcf');
+      await file.writeAsString(_vcard(rows), encoding: utf8);
+      return file.path;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  Future<void> _shareBackup(String path) async {
+    try {
+      await Share.shareXFiles([XFile(path)], text: 'نسخة جهات الاتصال');
+    } catch (_) {}
+  }
+
+  // -------------------------------------------------------- الحذف والتراجع
+
+  Future<void> _confirmDelete() async {
+    final rows = _selectedRows;
+    if (rows.isEmpty) {
+      setState(() => _status = 'علّم على الأرقام الأول.');
+      return;
+    }
+    final contacts = rows.map((r) => r.contactId).toSet().length;
+    final extra = contacts < rows.length
+        ? '\nأي رقم تاني على نفس الجهة هيتحذف معاها.'
+        : '';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('حذف ${rows.length} رقم'),
+        content: Text(
+            'هيتحذف ${rows.length} رقم من $contacts جهة اتصال.$extra\n'
+            'هتتعمل نسخة vCard قبل الحذف، وتقدر ترجعهم بزرار تراجع.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('احذف', style: TextStyle(color: kRed)),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await _doDelete(rows);
+  }
+
+  Future<void> _doDelete(List<CRow> rows) async {
+    setState(() {
+      _busy = true;
+      _status = 'بيعمل نسخة وبيمسح...';
+    });
+    final backup = await _saveBackup(rows);
+    if (backup == null) {
+      setState(() {
+        _busy = false;
+        _status = 'مفيش حاجة اتمسحت: مش قادر أعمل النسخة الاحتياطية.';
+      });
+      return;
+    }
+    try {
+      final ids = rows.map((r) => r.contactId).toSet().toList();
+      await FlutterContacts.deleteAll(ids);
+      if (!mounted) return;
+      setState(() {
+        _lastDeleted = rows;
+        _lastBackup = backup;
+        _selected.clear();
+        _busy = false;
+        _status = 'اتحذف ${ids.length} جهة اتصال · النسخة: $backup';
+      });
+      await _load(showSpinner: false);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _status = 'حصل خطأ في الحذف: $e';
+      });
+    }
+  }
+
+  Future<void> _undoDelete() async {
+    final rows = _lastDeleted;
+    if (rows.isEmpty) return;
+    setState(() {
+      _busy = true;
+      _status = 'بيرجع الأسماء...';
+    });
+    var restored = 0;
+    var failed = 0;
+    final grouped = <String, List<CRow>>{};
+    for (final row in rows) {
+      grouped.putIfAbsent(row.contactId, () => []).add(row);
+    }
+    for (final group in grouped.values) {
+      final first = group.first;
+      final contact = Contact(
+        name: Name(first: first.name),
+        phones: [
+          for (final row in group)
+            if (row.number.isNotEmpty) Phone(number: row.number),
+        ],
+      );
+      try {
+        Account? account;
+        if (first.accountType.isNotEmpty) {
+          account = Account(
+            id: '',
+            name: first.accountName,
+            type: first.accountType,
+          );
+        }
+        await FlutterContacts.create(contact, account: account);
+        restored++;
+      } catch (_) {
+        failed++;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _lastDeleted = [];
+      _status = 'رجع $restored جهة اتصال${failed > 0 ? ' · فشل $failed' : ''}';
+    });
+    await _load(showSpinner: false);
+  }
+
+  Future<void> _deleteDuplicates() async {
+    final groups = <String, List<CRow>>{};
+    for (final row in _all) {
+      final key = duplicateKey(row.number);
+      if (key == null) continue;
+      groups.putIfAbsent(key, () => []).add(row);
+    }
+    final victims = <CRow>[];
+    final seenContacts = <String>{};
+    for (final group in groups.values) {
+      if (group.length < 2) continue;
+      group.sort((a, b) => _rank(a.accountType).compareTo(_rank(b.accountType)));
+      for (final row in group.skip(1)) {
+        if (seenContacts.add(row.contactId)) victims.add(row);
+      }
+    }
+    if (victims.isEmpty) {
+      setState(() => _status = 'مفيش أرقام مكررة.');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('حذف ${victims.length} مكرر'),
+        content: Text('هيتحذف ${victims.length} جهة اتصال مكررة، '
+            'وهيفضل ${_all.length - victims.length} اسم.\n'
+            'هتتعمل نسخة vCard قبل الحذف.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('احذف', style: TextStyle(color: kRed)),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await _doDelete(victims);
+  }
+
+  int _rank(String type) {
+    final t = type.toLowerCase();
+    if (t.contains('sim')) return 2;
+    if (t == 'com.google') return 0;
+    if (t.isEmpty) return 1;
+    return 1;
+  }
+
+  // -------------------------------------------------------- خيارات السطر
+
+  Future<Contact?> _fetchFull(String id) async {
+    return FlutterContacts.get(
+      id,
+      properties: {
+        ContactProperty.name,
+        ContactProperty.phone,
+        ContactProperty.photoFullRes,
+      },
+    );
+  }
+
+  Future<void> _showActions(CRow row) async {
+    final items = <String>[
+      'اتصال',
+      'رسالة',
+      'واتساب',
+      'نسخ الرقم',
+      'تعديل الاسم',
+      'صورة',
+      'نقل لحساب تاني',
+    ];
+    final which = await showDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text('${row.name}\n${row.number} · ${row.accountLabel}'),
+        children: [
+          for (var i = 0; i < items.length; i++)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, i),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Text(items[i]),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (which == null) return;
+    switch (which) {
+      case 0:
+        await _call(row.number);
+      case 1:
+        await _sms(row.number);
+      case 2:
+        await _whatsapp(row.number);
+      case 3:
+        await _copy(row.number);
+      case 4:
+        await _rename(row);
+      case 5:
+        await _photo(row);
+      case 6:
+        await _move(row);
+    }
+  }
+
+  Future<void> _call(String number) async {
+    if (number.isEmpty) return;
+    final status = await ph.Permission.phone.request();
+    if (status.isGranted) {
+      try {
+        final intent = AndroidIntent(
+          action: 'android.intent.action.CALL',
+          data: 'tel:$number',
+        );
+        await intent.launch();
+        return;
+      } catch (_) {}
+    }
+    await _dial(number);
+  }
+
+  Future<void> _dial(String number) async {
+    final uri = Uri.parse('tel:$number');
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      setState(() => _status = 'مش لاقي تطبيق اتصال على الجهاز.');
+    }
+  }
+
+  Future<void> _sms(String number) async {
+    if (number.isEmpty) return;
+    final uri = Uri.parse('sms:$number');
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      setState(() => _status = 'مش لاقي تطبيق رسايل.');
+    }
+  }
+
+  Future<void> _whatsapp(String number) async {
+    if (number.isEmpty) return;
+    final uri = Uri.parse('https://wa.me/${_international(number)}');
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      setState(() => _status = 'واتساب مش متسطب.');
+    }
+  }
+
+  String _international(String number) {
+    final trimmed = number.trim();
+    final digits = trimmed.replaceAll(RegExp(r'[^0-9]'), '');
+    if (trimmed.startsWith('+')) return digits;
+    if (digits.startsWith('00')) return digits.substring(2);
+    if (digits.startsWith('0')) return '20${digits.substring(1)}';
+    return digits;
+  }
+
+  Future<void> _copy(String number) async {
+    await Clipboard.setData(ClipboardData(text: number));
+    setState(() => _status = 'اتنسخ الرقم: $number');
+  }
+
+  Future<void> _rename(CRow row) async {
+    final controller = TextEditingController(
+      text: row.name == 'بدون اسم' ? '' : row.name,
+    );
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('تعديل الاسم'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('هيتغير على: ${row.accountLabel}',
+                style: const TextStyle(fontSize: 12, color: kMuted)),
+            const SizedBox(height: 8),
+            TextField(controller: controller, autofocus: true),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: const Text('حفظ'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty) return;
+    setState(() => _status = 'بيعدل الاسم...');
+    try {
+      final contact = await _fetchFull(row.contactId);
+      if (contact == null) throw 'الجهة مش موجودة';
+      await FlutterContacts.update(contact.copyWith(name: Name(first: name)));
+      setState(() => _status = 'اتغير الاسم لـ $name');
+      await _load(showSpinner: false);
+    } catch (e) {
+      setState(() => _status = 'مش عارف يعدل الاسم: $e');
+    }
+  }
+
+  Future<void> _photo(CRow row) async {
+    final source = await showDialog<String>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text('صورة لـ ${row.name}'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 'gallery'),
+            child: const Text('من المعرض'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 'camera'),
+            child: const Text('من الكاميرا'),
+          ),
+        ],
+      ),
+    );
+    if (source == null) return;
+    try {
+      final picked = await ImagePicker().pickImage(
+        source: source == 'camera' ? ImageSource.camera : ImageSource.gallery,
+        maxWidth: 720,
+        maxHeight: 720,
+        imageQuality: 90,
+      );
+      if (picked == null) return;
+      setState(() => _status = 'بيحط الصورة...');
+      final bytes = await picked.readAsBytes();
+      final contact = await _fetchFull(row.contactId);
+      if (contact == null) throw 'الجهة مش موجودة';
+      await FlutterContacts.update(
+        contact.copyWith(photo: Photo(fullSize: Uint8List.fromList(bytes))),
+      );
+      setState(() => _status = 'اتحطت الصورة على ${row.name}');
+      await _load(showSpinner: false);
+    } catch (e) {
+      setState(() => _status = 'مش عارف يحط الصورة: $e');
+    }
+  }
+
+  Future<void> _move(CRow row) async {
+    setState(() => _status = 'بيجيب الحسابات...');
+    List<Account> accounts = [];
+    try {
+      accounts = await FlutterContacts.accounts.getAll();
+    } catch (_) {}
+    final options = accounts
+        .where((a) => !a.type.toLowerCase().contains('sim'))
+        .where((a) => accountLabelOf(a.type, a.name) != row.accountLabel)
+        .toList();
+    if (!mounted) return;
+    setState(() => _status = '');
+    if (options.isEmpty) {
+      setState(() => _status = 'مفيش حساب تاني ينفع النقل عليه.');
+      return;
+    }
+    final picked = await showDialog<Account>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text('${row.name} · ${row.number}'),
+        children: [
+          for (final account in options)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, account),
+              child: Text('نقل إلى ${accountLabelOf(account.type, account.name)}'),
+            ),
+        ],
+      ),
+    );
+    if (picked == null) return;
+    setState(() => _status = 'بينقل...');
+    try {
+      final backup = await _saveBackup([row]);
+      if (backup == null) throw 'مش قادر أعمل النسخة الاحتياطية';
+      final contact = await _fetchFull(row.contactId);
+      if (contact == null) throw 'الجهة مش موجودة';
+      final moved = Contact(
+        name: contact.name ?? Name(first: row.name),
+        phones: contact.phones.isEmpty
+            ? [Phone(number: row.number)]
+            : contact.phones,
+        photo: contact.photo,
+      );
+      await FlutterContacts.create(moved, account: picked);
+      await FlutterContacts.delete(row.contactId);
+      setState(() => _status =
+          'اتنقل على ${accountLabelOf(picked.type, picked.name)} · النسخة: $backup');
+      await _load(showSpinner: false);
+    } catch (e) {
+      setState(() => _status = 'مش عارف ينقل: $e');
+    }
+  }
+
+  Future<void> _backupAll() async {
+    if (_all.isEmpty) {
+      setState(() => _status = 'مفيش أسماء تعملها نسخة.');
+      return;
+    }
+    setState(() => _status = 'بيعمل نسخة...');
+    final path = await _saveBackup(_all);
+    if (path == null) {
+      setState(() => _status = 'مش قادر يعمل النسخة.');
+      return;
+    }
+    setState(() => _status = 'النسخة: $path (${_all.length} اسم)');
+    await _shareBackup(path);
+  }
+
+  Future<void> _showSort() async {
+    final which = await showDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('الترتيب'),
+        children: [
+          for (var i = 0; i < 3; i++)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, i),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Text(
+                  const ['بالاسم', 'بالاسم مع تجميع بالحروف', 'بالحساب'][i],
+                  style: TextStyle(
+                    fontWeight:
+                        _sortMode == i ? FontWeight.bold : FontWeight.normal,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (which == null) return;
+    setState(() => _sortMode = which);
+    await prefs.setInt('sort', which);
+    _applyFilter();
+  }
+
+  Future<void> _toggleDark() async {
+    final dark = !_dark;
+    themeNotifier.value = dark ? ThemeMode.dark : ThemeMode.light;
+    await prefs.setBool('dark', dark);
+  }
+
+  Future<void> _showMenu() async {
+    final which = await showDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text('A2R Contacts $kVersion'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 0),
+            child: const Text('نسخة احتياطية لكل الأسماء'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 1),
+            child: const Text('ترتيب وتجميع'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 2),
+            child: const Text('حذف المكرر كله'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 3),
+            child: Text(_dark ? 'وضع نهاري' : 'وضع ليلي'),
+          ),
+        ],
+      ),
+    );
+    switch (which) {
+      case 0:
+        await _backupAll();
+      case 1:
+        await _showSort();
+      case 2:
+        await _deleteDuplicates();
+      case 3:
+        await _toggleDark();
+    }
+  }
+
+  // -------------------------------------------------------- الواجهة
+
+  List<String> get _accountChips {
+    final counts = <String, int>{};
+    for (final row in _all) {
+      counts[row.accountLabel] = (counts[row.accountLabel] ?? 0) + 1;
+    }
+    return counts.entries.map((e) => '${e.key} (${e.value})').toList();
+  }
+
+  Widget _chip(String label, bool active, VoidCallback onTap) {
+    final dark = _dark;
+    return Padding(
+      padding: const EdgeInsets.only(left: 6),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: active
+                ? (dark ? const Color(0xFF1E3A8A) : const Color(0xFFE8EFFD))
+                : (dark ? kDarkField : kField),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              color: active ? (dark ? kBlueLight : kBlue) : kMuted,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEntry(Entry entry) {
+    if (entry.header != null) {
+      return Container(
+        width: double.infinity,
+        color: _dark ? kDarkSurface : const Color(0xFFF8FAFC),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        child: Text(
+          entry.header!,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.bold,
+            color: _dark ? kBlueLight : kBlue,
+          ),
+        ),
+      );
+    }
+    final row = entry.row!;
+    final selected = _selected.contains(row.key);
+    final isDuplicate = (_duplicates[duplicateKey(row.number)] ?? 0) > 1;
+    final subtitle = [
+      if (row.number.isNotEmpty) row.number,
+      row.accountLabel,
+      if (isDuplicate) 'مكرر',
+    ].join(' · ');
+    return InkWell(
+      onTap: () => _showActions(row),
+      onLongPress: () => _toggle(row),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(
+          children: [
+            Checkbox(
+              value: selected,
+              onChanged: (_) => _toggle(row),
+              visualDensity: VisualDensity.compact,
+            ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    row.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: kMuted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = _dark;
+    final accountChips = _accountChips;
+    final duplicateRows = _all
+        .where((r) => (_duplicates[duplicateKey(r.number)] ?? 0) > 1)
+        .length;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('A2R Contacts'),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const AddPage()),
+              );
+              await _load(showSpinner: false);
+            },
+            child: Text(
+              'إضافة +',
+              style: TextStyle(color: kBlueLight, fontSize: 14),
+            ),
+          ),
+          IconButton(
+            onPressed: _showMenu,
+            icon: const Icon(Icons.more_vert, color: kBlueLight),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+            child: TextField(
+              controller: _searchCtrl,
+              decoration: InputDecoration(
+                hintText: 'ابحث باسم أو رقم',
+                filled: true,
+                fillColor: dark ? kDarkField : kField,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide.none,
+                ),
+                isDense: true,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              ),
+              style: const TextStyle(fontSize: 14),
+            ),
+          ),
+          SizedBox(
+            height: 40,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              children: [
+                _chip('الكل (${_all.length})',
+                    _accountFilter == null && !_dupOnly, () {
+                  setState(() {
+                    _accountFilter = null;
+                    _dupOnly = false;
+                  });
+                  _applyFilter();
+                }),
+                for (final label in accountChips)
+                  _chip(
+                    label,
+                    _accountFilter == label.split(' (').first && !_dupOnly,
+                    () {
+                      setState(() {
+                        _accountFilter = label.split(' (').first;
+                        _dupOnly = false;
+                      });
+                      _applyFilter();
+                    },
+                  ),
+                if (duplicateRows > 0)
+                  _chip('المكرر ($duplicateRows)', _dupOnly, () {
+                    setState(() {
+                      _dupOnly = true;
+                      _accountFilter = null;
+                    });
+                    _applyFilter();
+                  }),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: Row(
+              children: [
+                TextButton(
+                  onPressed: _toggleAllFiltered,
+                  child: Text(
+                    _shown.isNotEmpty &&
+                            _shown.every((r) => _selected.contains(r.key))
+                        ? 'إلغاء التحديد'
+                        : 'تحديد الكل',
+                    style: TextStyle(fontSize: 13, color: kBlue),
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    _shown.length == _all.length
+                        ? '${_all.length}'
+                        : '${_shown.length} من ${_all.length}',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 12, color: kMuted),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _busy ? null : _confirmDelete,
+                  child: Text(
+                    _selected.isEmpty ? 'حذف' : 'حذف (${_selected.length})',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: _selected.isEmpty ? kMuted : kRed,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (_update != null)
+            Container(
+              color: dark ? const Color(0xFF1E3A8A) : const Color(0xFFE8EFFD),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'فيه نسخة جديدة ${_update!.version}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: dark ? kBlueLight : kBlue,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      final uri = Uri.parse(_update!.apkUrl);
+                      await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    },
+                    child: const Text('نزّل التحديث', style: TextStyle(fontSize: 12)),
+                  ),
+                  InkWell(
+                    onTap: () => setState(() => _update = null),
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.close, size: 16),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (_loading) const LinearProgressIndicator(minHeight: 2),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Text(
+                _status,
+                style: const TextStyle(fontSize: 12, color: kMuted),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: () async {
+                await _load(showSpinner: false);
+                await _checkUpdate();
+              },
+              child: ListView.builder(
+                itemCount: _entries.length,
+                itemBuilder: (context, index) => _buildEntry(_entries[index]),
+              ),
+            ),
+          ),
+          if (_lastDeleted.isNotEmpty)
+            Container(
+              color: dark ? const Color(0xFF3F2D12) : const Color(0xFFFFF7ED),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'اتحذف ${_lastDeleted.length}',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: dark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _undoDelete,
+                    child: const Text('تراجع'),
+                  ),
+                  if (_lastBackup != null)
+                    TextButton(
+                      onPressed: () => _shareBackup(_lastBackup!),
+                      child: const Text('مشاركة النسخة'),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- إضافة
+
+class AddPage extends StatefulWidget {
+  const AddPage({super.key});
+
+  @override
+  State<AddPage> createState() => _AddPageState();
+}
+
+class _AddPageState extends State<AddPage> {
+  final TextEditingController _input = TextEditingController();
+  List<Account> _accounts = [];
+  Account? _account;
+  bool _twoLineMode = false;
+  bool _busy = false;
+  String _status = '';
+  int _done = 0;
+  int _total = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAccounts();
+  }
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadAccounts() async {
+    setState(() => _status = 'بيجيب الحسابات...');
+    try {
+      final list = await FlutterContacts.accounts.getAll();
+      final writable = list
+          .where((a) => !a.type.toLowerCase().contains('sim'))
+          .toList()
+        ..sort((a, b) => accountLabelOf(a.type, a.name)
+            .compareTo(accountLabelOf(b.type, b.name)));
+      if (!mounted) return;
+      setState(() {
+        _accounts = writable;
+        _account = writable.isEmpty ? null : writable.first;
+        _status = writable.isEmpty ? 'مفيش حساب ينفع نضيف عليه.' : '';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _status = 'حصل خطأ في قراءة الحسابات: $e');
+    }
+  }
+
+  bool _isNumberLine(String line) {
+    var digits = 0;
+    for (final rune in line.runes) {
+      final ch = String.fromCharCode(rune);
+      if (RegExp(r'[0-9]').hasMatch(ch)) {
+        digits++;
+      } else if ('+-() '.contains(ch)) {
+        continue;
+      } else {
+        return false;
+      }
+    }
+    return digits >= 3;
+  }
+
+  List<Map<String, String>> _parse(String text) {
+    final lines = text.split('\n');
+    final out = <Map<String, String>>[];
+    if (_twoLineMode) {
+      String? pending;
+      for (final raw in lines) {
+        final line = raw.trim();
+        if (line.isEmpty) continue;
+        if (_isNumberLine(line)) {
+          out.add({'name': pending ?? line, 'number': line});
+          pending = null;
+        } else {
+          if (pending != null) out.add({'name': pending, 'number': ''});
+          pending = line;
+        }
+      }
+      if (pending != null) out.add({'name': pending, 'number': ''});
+      out.removeWhere((item) => item['number']!.isEmpty);
+      return out;
+    }
+    final pattern = RegExp(r'([+]?[0-9][0-9\s\-()]{2,})\s*$');
+    for (final raw in lines) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      final match = pattern.firstMatch(line);
+      if (match == null) continue;
+      final number = match.group(1)!.trim();
+      if (number.replaceAll(RegExp(r'[^0-9]'), '').length < 3) continue;
+      var name = line.substring(0, match.start).trim();
+      name = name.replaceAll(RegExp(r'[,;:\-،()\s]+$'), '');
+      if (name.isEmpty) name = number;
+      out.add({'name': name, 'number': number});
+    }
+    return out;
+  }
+
+  Future<void> _add() async {
+    if (_busy) return;
+    if (_account == null) {
+      setState(() => _status = 'مفيش حساب ينفع نضيف عليه.');
+      return;
+    }
+    final items = _parse(_input.text);
+    if (items.isEmpty) {
+      setState(() => _status = _twoLineMode
+          ? 'مفيش سطور مفهومة. اكتب الاسم في سطر والرقم في السطر اللي بعده.'
+          : 'مفيش سطور مفهومة. اكتب كل سطر: الاسم, الرقم');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _total = items.length;
+      _done = 0;
+      _status = 'بيضيف 0 من ${items.length}';
+    });
+    var failed = 0;
+    for (final item in items) {
+      try {
+        await FlutterContacts.create(
+          Contact(
+            name: Name(first: item['name']!),
+            phones: [Phone(number: item['number']!)],
+          ),
+          account: _account,
+        );
+        _done++;
+      } catch (_) {
+        failed++;
+      }
+      if (mounted) {
+        setState(() => _status = 'بيضيف $_done من ${items.length}');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _status = 'تم إضافة $_done على ${accountLabelOf(_account!.type, _account!.name)}'
+          '${failed > 0 ? ' · فشل $failed' : ''}';
+      if (_done > 0) _input.clear();
+    });
+  }
+
+  Widget _modeTab(String label, bool active, VoidCallback onTap) {
+    final dark = themeNotifier.value == ThemeMode.dark;
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            color: active
+                ? (dark ? const Color(0xFF1E3A8A) : const Color(0xFFE8EFFD))
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 13,
+              color: active ? (dark ? kBlueLight : kBlue) : kMuted,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = themeNotifier.value == ThemeMode.dark;
+    return Scaffold(
+      appBar: AppBar(title: const Text('إضافة أسماء')),
+      body: ListView(
+        padding: const EdgeInsets.all(14),
+        children: [
+          const Text('الحساب اللي هيتضاف عليه',
+              style: TextStyle(fontSize: 13, color: kMuted)),
+          const SizedBox(height: 6),
+          DropdownButtonFormField<Account>(
+            initialValue: _account,
+            decoration: InputDecoration(
+              filled: true,
+              fillColor: dark ? kDarkField : kField,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide.none,
+              ),
+              isDense: true,
+            ),
+            items: [
+              for (final account in _accounts)
+                DropdownMenuItem(
+                  value: account,
+                  child: Text(accountLabelOf(account.type, account.name)),
+                ),
+            ],
+            onChanged: (value) => setState(() => _account = value),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              _modeTab('اسم, رقم في سطر', !_twoLineMode,
+                  () => setState(() => _twoLineMode = false)),
+              _modeTab('اسم في سطر ورقم بعده', _twoLineMode,
+                  () => setState(() => _twoLineMode = true)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _input,
+            maxLines: 8,
+            minLines: 6,
+            decoration: InputDecoration(
+              hintText: _twoLineMode
+                  ? 'محمد احمد\n01022263850\nسارة علي\n01234567890'
+                  : 'محمد احمد, 01022263850',
+              filled: true,
+              fillColor: dark ? kDarkField : kField,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide.none,
+              ),
+            ),
+            style: const TextStyle(fontSize: 14),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              onPressed: _busy ? null : _add,
+              child: const Text('إضافة الكل'),
+            ),
+          ),
+          if (_busy) ...[
+            const SizedBox(height: 10),
+            LinearProgressIndicator(
+              value: _total == 0 ? null : _done / _total,
+              minHeight: 3,
+            ),
+          ],
+          const SizedBox(height: 10),
+          Text(_status, style: const TextStyle(fontSize: 13)),
+        ],
+      ),
+    );
+  }
+}
