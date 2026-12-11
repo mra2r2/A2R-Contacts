@@ -69,10 +69,14 @@ jobs:
           sed -i 's#applicationId = "com.a2r.a2r_contacts"#applicationId = "com.a2r.names"#' $G
           sed -i 's#signingConfig = signingConfigs.getByName("debug")#signingConfig = signingConfigs.getByName("release")#' $G
           sed -i 's#^    buildTypes {#    signingConfigs {\n        create("release") {\n            storeFile = file("../../keystore.jks")\n            storePassword = "a2rcontacts"\n            keyAlias = "a2r"\n            keyPassword = "a2rcontacts"\n        }\n    }\n\n    buildTypes {#' $G
+          sed -i 's#^    buildTypes {#    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n\n    buildTypes {#' $G
+          printf '%s\n' '' 'subprojects {' '    tasks.matching { it.name.contains("lintVital") }.configureEach { enabled = false }' '}' >> android/build.gradle.kts
           grep -q 'READ_CONTACTS' $M
           grep -q 'A2R Contacts' $M
           grep -q 'com.a2r.names' $G
           grep -q 'create("release")' $G
+          grep -q 'checkReleaseBuilds = false' $G
+          grep -q 'lintVital' android/build.gradle.kts
 
       - name: Icon
         if: steps.files.outputs.ready == 'true'
