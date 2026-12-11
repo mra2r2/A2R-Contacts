@@ -161,6 +161,9 @@ String simLabel(String name) {
   // ICCID (long number) is what some phones store as the SIM account name.
   if (digitsOnly && raw.length >= 8) return 'شريحة';
   final num = RegExp(r'[0-9]+').firstMatch(raw);
+  if (lower.contains('sdn') || lower.contains('fdn')) {
+    return num != null ? 'أرقام خدمة · شريحة ${num.group(0)}' : 'أرقام خدمة · شريحة';
+  }
   if (lower.contains('sim') || lower.contains('شريحة')) {
     if (num != null) return 'شريحة ${num.group(0)}';
     return 'شريحة';
@@ -169,18 +172,98 @@ String simLabel(String name) {
   return 'شريحة · $raw';
 }
 
+/// نوع الحساب ده تبع تطبيق (واتساب، تليجرام...) مش مكان تخزين حقيقي.
+bool isAppAccountType(String type) {
+  final t = type.toLowerCase();
+  if (t.isEmpty || t == 'com.google' || t.contains('sim')) return false;
+  const hints = [
+    'whatsapp', 'telegram', 'truecaller', 'tachyon', 'viber', 'signal',
+    'facebook', 'imo', 'botim', 'skype', 'duo', 'line', 'wechat',
+    'linkedin', 'zoom', 'messenger', 'snapchat', 'instagram', 'kik',
+    'hike', 'threema',
+  ];
+  return hints.any(t.contains);
+}
+
+bool isSimType(String type) => type.toLowerCase().contains('sim');
+
+bool isExchangeType(String type) {
+  final t = type.toLowerCase();
+  return t.contains('exchange') || t.contains('outlook') || t.contains('eas');
+}
+
+bool isLocalType(String type) {
+  final t = type.toLowerCase();
+  if (t.isEmpty) return true;
+  if (isAppAccountType(t) || isSimType(t)) return false;
+  return t.contains('local') || t.contains('device') || t.contains('phone');
+}
+
+/// الأماكن المسموح ننقل/ننسخ عليها: Google والجهاز وExchange بس (والشرايح لوحدها).
+bool isTargetType(String type) {
+  if (isAppAccountType(type) || isSimType(type)) return false;
+  return type == 'com.google' || isLocalType(type) || isExchangeType(type);
+}
+
 String accountLabelOf(String type, String name) {
   final t = type.toLowerCase();
+  if (t == kSimRowType) return name.isEmpty ? 'شريحة' : name;
   if (t.contains('sim')) return simLabel(name);
   if (t == 'com.google') return name.isEmpty ? 'Google' : 'Google · $name';
   if (t.contains('whatsapp')) return 'WhatsApp';
-  if (t.contains('local') || t.contains('device') || t.contains('phone')) {
+  if (t.contains('telegram')) return 'Telegram';
+  if (t.contains('truecaller')) return 'Truecaller';
+  if (t.contains('tachyon') || t.contains('duo')) return 'Google Meet';
+  if (t.contains('viber')) return 'Viber';
+  if (t.contains('signal')) return 'Signal';
+  if (t.contains('facebook') || t.contains('messenger')) return 'Facebook';
+  if (t.contains('imo')) return 'imo';
+  if (t.contains('botim')) return 'BOTIM';
+  if (t.contains('skype')) return 'Skype';
+  if (t.contains('local') || t.contains('device') || t.contains('phone') || t.isEmpty) {
     return 'الجهاز';
   }
   if (t.contains('exchange') || t.contains('outlook') || t.contains('eas')) {
     return name.isEmpty ? 'Exchange' : 'Exchange · $name';
   }
   return name.isEmpty ? type : name;
+}
+
+/// ترتيب الحسابات لما الجهة تكون على أكتر من حساب: Google ثم الجهاز ثم Exchange ثم الشريحة ثم التطبيقات.
+int accountPriority(String type) {
+  if (type == 'com.google') return 0;
+  if (isLocalType(type)) return 1;
+  if (isExchangeType(type)) return 2;
+  if (isSimType(type)) return 3;
+  if (isAppAccountType(type)) return 5;
+  return 4;
+}
+
+/// بيحوّل الأرقام العربي/الفارسي (٠١٢ / ۰۱۲) لأرقام إنجليزي.
+String normalizeDigits(String text) {
+  final out = StringBuffer();
+  for (final unit in text.runes) {
+    if (unit >= 0x0660 && unit <= 0x0669) {
+      out.writeCharCode(0x30 + unit - 0x0660);
+    } else if (unit >= 0x06F0 && unit <= 0x06F9) {
+      out.writeCharCode(0x30 + unit - 0x06F0);
+    } else {
+      out.writeCharCode(unit);
+    }
+  }
+  return out.toString();
+}
+
+/// نوع السطور اللي اتقرت من الشريحة مباشرة (id = sim:<subId>:<record>).
+const String kSimRowType = 'a2r.sim';
+
+bool isSimRowId(String id) => id.startsWith('sim:');
+
+int simRowSub(String id) => int.tryParse(id.split(':').elementAt(1)) ?? -1;
+
+int simRowRecord(String id) {
+  final parts = id.split(':');
+  return parts.length > 2 ? (int.tryParse(parts[2]) ?? -1) : -1;
 }
 
 String? duplicateKey(String number) {
@@ -301,7 +384,10 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
     String type = '';
     String accName = '';
     if (accounts.isNotEmpty) {
-      final a = accounts.first as Map;
+      final sortedAccounts = [...accounts]..sort((x, y) =>
+          accountPriority(((x as Map)['type'] as String?) ?? '')
+              .compareTo(accountPriority(((y as Map)['type'] as String?) ?? '')));
+      final a = sortedAccounts.first as Map;
       type = (a['type'] as String?) ?? '';
       accName = (a['name'] as String?) ?? '';
       label = accountLabelOf(type, accName);
@@ -367,45 +453,82 @@ String groupLetter(String name) {
   return RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(normalized) ? normalized : '#';
 }
 
-String _vcardUnescape(String value) => value
-    .replaceAll('\\n', '\n')
-    .replaceAll('\\,', ',')
-    .replaceAll('\\;', ';')
-    .replaceAll('\\\\', '\\');
+bool _nameEmpty(Name? name) {
+  if (name == null) return true;
+  final parts = [
+    name.prefix, name.first, name.middle, name.last, name.suffix, name.nickname,
+  ];
+  return parts.every((p) => (p ?? '').trim().isEmpty);
+}
 
-/// بيقرا ملف vCard بسيط (اللي التطبيق بيعمله في النسخة الاحتياطية).
+String nameText(Name? name) {
+  if (_nameEmpty(name)) return '';
+  return [name!.prefix, name.first, name.middle, name.last, name.suffix]
+      .map((p) => (p ?? '').trim())
+      .where((p) => p.isNotEmpty)
+      .join(' ');
+}
+
+const String kAccountExtra = 'X-A2R-ACCOUNT';
+
+/// نسخة نضيفة من جهة الاتصال تنفع للإضافة: من غير ids، والاسم الفاضي يفضل فاضي،
+/// ومن غير ملاحظة «الحساب:» القديمة.
+Contact cleanContact(Contact c) {
+  return Contact(
+    name: _nameEmpty(c.name) ? null : c.name,
+    photo: c.photo,
+    phones: c.phones,
+    emails: c.emails,
+    addresses: c.addresses,
+    organizations: c.organizations,
+    websites: c.websites,
+    socialMedias: c.socialMedias,
+    events: c.events,
+    relations: c.relations,
+    notes: c.notes
+        .where((n) => !n.note.trim().startsWith('الحساب:') && n.note.trim().isNotEmpty)
+        .toList(),
+  );
+}
+
+/// بيقرا ملف vCard بمكتبة flutter_contacts (بتفك QUOTED-PRINTABLE والـ charset
+/// فالأسماء العربي بتفضل سليمة). كل جهة = عنصر واحد، ومعاها الحساب لو مكتوب.
 List<Map<String, dynamic>> parseVcards(String text) {
   final out = <Map<String, dynamic>>[];
-  String name = '';
-  String note = '';
-  var numbers = <String>[];
-  for (final raw in const LineSplitter().convert(text)) {
-    final line = raw.trim();
-    if (line.isEmpty) continue;
-    if (line.toUpperCase().startsWith('BEGIN:VCARD')) {
-      name = '';
-      note = '';
-      numbers = <String>[];
-    } else if (line.toUpperCase().startsWith('FN:')) {
-      name = _vcardUnescape(line.substring(3)).trim();
-    } else if (line.toUpperCase().startsWith('N:') && name.isEmpty) {
-      final parts = line.substring(2).split(';');
-      name = _vcardUnescape(parts.first).trim();
-    } else if (line.toUpperCase().startsWith('TEL')) {
-      final index = line.indexOf(':');
-      if (index >= 0) {
-        final value = _vcardUnescape(line.substring(index + 1)).trim();
-        if (value.isNotEmpty) numbers.add(value);
-      }
-    } else if (line.toUpperCase().startsWith('NOTE:')) {
-      note = _vcardUnescape(line.substring(5)).trim();
-    } else if (line.toUpperCase().startsWith('END:VCARD')) {
-      out.add({
-        'name': name,
-        'numbers': numbers,
-        'note': note,
-      });
+  List<Contact> contacts;
+  try {
+    contacts = FlutterContacts.vCard.import(text);
+  } catch (_) {
+    contacts = const [];
+  }
+  for (final c in contacts) {
+    var account = '';
+    for (final extra in c.extras) {
+      if (extra.name.toUpperCase() == kAccountExtra) account = extra.value;
     }
+    var note = '';
+    for (final n in c.notes) {
+      if (n.note.trim().startsWith('الحساب:')) note = n.note.trim();
+    }
+    final numbers = c.phones
+        .map((p) => p.number.trim())
+        .where((n) => n.isNotEmpty)
+        .toList();
+    var name = nameText(c.name);
+    if (name.isEmpty) {
+      final display = (c.displayName ?? '').trim();
+      // vCard قديم: FN فيها الرقم لما الجهة من غير اسم.
+      if (display.isNotEmpty && !numbers.contains(display)) name = display;
+    }
+    out.add({
+      'name': name,
+      'numbers': numbers,
+      'note': note,
+      'account': account,
+      'contact': name.isNotEmpty && _nameEmpty(c.name)
+          ? cleanContact(c).copyWith(name: Name(first: name))
+          : cleanContact(c),
+    });
   }
   return out;
 }
@@ -450,18 +573,35 @@ class SimInfo {
 const MethodChannel kSimChannel = MethodChannel('a2r/sim_info');
 const MethodChannel kFileChannel = MethodChannel('a2r/files');
 
+const MethodChannel kContactsChannel = MethodChannel('a2r/contacts');
+
 class SimAdnInfo {
   final bool supported;
+  final bool legacy;
   final List<Map<String, dynamic>> files;
-  const SimAdnInfo(this.supported, this.files);
+  final String error;
+  const SimAdnInfo(this.supported, this.files,
+      {this.legacy = false, this.error = ''});
+  bool get usable => (supported || legacy) && files.isNotEmpty;
 }
 
-/// بيجيب مساحات الشريحة اللي تقبل كتابة أسماء (ADN) — أندرويد 12 وأحدث.
+Map<String, dynamic> _asMap(dynamic value) {
+  if (value is Map) return Map<String, dynamic>.from(value);
+  return {'ok': false, 'code': 'error', 'message': 'رد غير متوقع: $value'};
+}
+
+/// بيجيب مساحات الشريحة اللي تقبل كتابة أسماء (ADN). أندرويد 12+ بالـ SimPhonebook،
+/// وأقدم من كده بالطريقة القديمة (icc).
 Future<SimAdnInfo> simAdnInfo() async {
   try {
-    final map = await kSimChannel.invokeMethod<Map>('simAdn');
-    if (map == null) return const SimAdnInfo(false, []);
+    final map = _asMap(await kSimChannel.invokeMethod('simAdn'));
+    if (map['ok'] == false) {
+      final msg = '${map['message']}';
+      unawaited(logError('simAdn: $msg', null));
+      return SimAdnInfo(false, const [], error: msg);
+    }
     final supported = map['supported'] == true;
+    final legacy = map['legacy'] == true;
     final files = <Map<String, dynamic>>[];
     final raw = map['files'];
     if (raw is List) {
@@ -469,28 +609,229 @@ Future<SimAdnInfo> simAdnInfo() async {
         if (item is Map) files.add(Map<String, dynamic>.from(item));
       }
     }
-    return SimAdnInfo(supported, files);
-  } catch (_) {
-    return const SimAdnInfo(false, []);
+    files.sort((a, b) => ((a['slot'] as num?)?.toInt() ?? 0)
+        .compareTo((b['slot'] as num?)?.toInt() ?? 0));
+    return SimAdnInfo(supported, files, legacy: legacy);
+  } catch (e, s) {
+    unawaited(logError('simAdn: $e', s));
+    return SimAdnInfo(false, const [], error: '$e');
   }
 }
 
-/// بيكتب اسم ورقم على الشريحة. بيرجع true لو اتحفظ.
-/// نتيجة الكتابة على الشريحة: ok أو full (الشريحة مليانة) أو fail.
-Future<String> simCopyRecord(
+/// بيقرا الأسماء اللي على الشريحة مباشرة.
+Future<Map<String, dynamic>> simReadRecords(int subscriptionId) async {
+  try {
+    return _asMap(await kSimChannel
+        .invokeMethod('simRead', {'subscriptionId': subscriptionId}));
+  } catch (e) {
+    return {'ok': false, 'code': 'error', 'message': '$e'};
+  }
+}
+
+/// بيكتب اسم ورقم على الشريحة. النتيجة فيها ok و code
+/// (ok / full / invalid / invalid_number / rejected / permission / error) و message
+/// وshortened لو الاسم اتقص عشان مساحة الشريحة.
+Future<Map<String, dynamic>> simCopyRecord(
     int subscriptionId, String name, String number) async {
   try {
-    final ok = await kSimChannel.invokeMethod<bool>('simCopy', {
+    return _asMap(await kSimChannel.invokeMethod('simCopy', {
       'subscriptionId': subscriptionId,
       'name': name,
       'number': number,
-    });
-    return ok == true ? 'ok' : 'fail';
-  } on PlatformException catch (e) {
-    return e.code == 'full' ? 'full' : 'fail';
-  } catch (_) {
-    return 'fail';
+    }));
+  } catch (e) {
+    return {'ok': false, 'code': 'error', 'message': '$e'};
   }
+}
+
+Future<Map<String, dynamic>> simDeleteRecord(
+    int subscriptionId, int record, String name, String number) async {
+  try {
+    return _asMap(await kSimChannel.invokeMethod('simDelete', {
+      'subscriptionId': subscriptionId,
+      'record': record,
+      'name': name,
+      'number': number,
+    }));
+  } catch (e) {
+    return {'ok': false, 'code': 'error', 'message': '$e'};
+  }
+}
+
+Future<Map<String, dynamic>> simUpdateRecord(int subscriptionId, int record,
+    String name, String number, String newName, String newNumber) async {
+  try {
+    return _asMap(await kSimChannel.invokeMethod('simUpdate', {
+      'subscriptionId': subscriptionId,
+      'record': record,
+      'name': name,
+      'number': number,
+      'newName': newName,
+      'newNumber': newNumber,
+    }));
+  } catch (e) {
+    return {'ok': false, 'code': 'error', 'message': '$e'};
+  }
+}
+
+/// سبب الفشل بالعربي.
+String simReason(String code) {
+  switch (code) {
+    case 'full':
+      return 'الشريحة مليانة';
+    case 'invalid_number':
+      return 'الرقم مش مقبول على الشريحة';
+    case 'invalid':
+      return 'الشريحة رفضت الاسم أو الرقم';
+    case 'rejected':
+      return 'الشريحة رفضت الكتابة';
+    case 'permission':
+      return 'محتاج إذن جهات الاتصال';
+    case 'not_found':
+      return 'الجهة مش موجودة';
+    case 'verify_failed':
+      return 'النسخة الجديدة طلعت ناقصة';
+    default:
+      return 'خطأ';
+  }
+}
+
+/// بينسخ/بينقل جهة اتصال لحساب (type و name فاضيين = الجهاز).
+/// النقل بيمسح نسخ الحسابات القديمة بس، مش الجهة كلها ولا نسخ التطبيقات.
+Future<Map<String, dynamic>> copyContactTo(
+    String contactId, String type, String name, bool move,
+    {bool newestOnly = false}) async {
+  try {
+    return _asMap(await kContactsChannel.invokeMethod('copyContact', {
+      'contactId': contactId,
+      'type': type,
+      'name': name,
+      'move': move,
+      'newestOnly': newestOnly,
+    }));
+  } catch (e) {
+    return {'ok': false, 'code': 'error', 'message': '$e'};
+  }
+}
+
+/// مكان تخزين ينفع ننقل/ننسخ عليه: حساب (Google/الجهاز/Exchange) أو شريحة.
+class Target {
+  final bool sim;
+  final String type;
+  final String name;
+  final int subId;
+  final int slot;
+  final String label;
+  final int count;
+
+  const Target.account(this.type, this.name, this.label, {this.count = 0})
+      : sim = false,
+        subId = -1,
+        slot = -1;
+
+  const Target.simCard(this.subId, this.slot, this.label, {this.count = 0})
+      : sim = true,
+        type = kSimRowType,
+        name = '';
+
+  String get key => sim ? 'sim:$subId' : '$type|$name';
+
+  bool get isLocal => !sim && isLocalType(type);
+
+  Account? get account =>
+      (!sim && type.isNotEmpty && name.isNotEmpty)
+          ? Account(id: '', name: name, type: type)
+          : null;
+
+  @override
+  bool operator ==(Object other) => other is Target && other.key == key;
+
+  @override
+  int get hashCode => key.hashCode;
+}
+
+/// الحسابات المسموحة بس (Google والجهاز وExchange)، من الحسابات اللي فعلاً عليها أسماء
+/// + حسابات الجهاز، ومعاهم الشرايح لو sims = true.
+Future<List<Target>> loadTargets({bool sims = false}) async {
+  final found = <String, Target>{};
+  try {
+    final raw = await kContactsChannel.invokeMethod<List>('rawAccounts');
+    for (final item in raw ?? const []) {
+      if (item is! Map) continue;
+      final type = (item['type'] as String?) ?? '';
+      final name = (item['name'] as String?) ?? '';
+      if (!isTargetType(type)) continue;
+      found['$type|$name'] = Target.account(type, name, accountLabelOf(type, name),
+          count: (item['count'] as num?)?.toInt() ?? 0);
+    }
+  } catch (e, s) {
+    unawaited(logError('rawAccounts: $e', s));
+  }
+  try {
+    for (final a in await FlutterContacts.accounts.getAll()) {
+      if (!isTargetType(a.type)) continue;
+      found.putIfAbsent('${a.type}|${a.name}',
+          () => Target.account(a.type, a.name, accountLabelOf(a.type, a.name)));
+    }
+  } catch (_) {}
+  if (!found.values.any((t) => t.isLocal)) {
+    found['|'] = const Target.account('', '', 'الجهاز');
+  }
+  final list = found.values.toList()
+    ..sort((a, b) {
+      final byPriority =
+          accountPriority(a.type).compareTo(accountPriority(b.type));
+      if (byPriority != 0) return byPriority;
+      return a.label.compareTo(b.label);
+    });
+  if (sims) {
+    final info = await simAdnInfo();
+    if (info.usable) {
+      for (final file in info.files) {
+        final slot = (file['slot'] as num?)?.toInt() ?? 0;
+        list.add(Target.simCard(
+          (file['subscriptionId'] as num?)?.toInt() ?? -1,
+          slot,
+          'SIM ${slot + 1}',
+        ));
+      }
+    }
+  }
+  return list;
+}
+
+/// المكان الافتراضي للإضافة: الحساب الافتراضي للجهاز لو مسموح، وإلا Google، وإلا الجهاز.
+Future<Target?> defaultTarget(List<Target> targets) async {
+  final accounts = targets.where((t) => !t.sim).toList();
+  if (accounts.isEmpty) return null;
+  try {
+    final def = await FlutterContacts.accounts.getDefault();
+    if (def != null) {
+      for (final t in accounts) {
+        if (t.type == def.type && t.name == def.name) return t;
+      }
+    }
+  } catch (_) {}
+  for (final t in accounts) {
+    if (t.type == 'com.google') return t;
+  }
+  return accounts.first;
+}
+
+/// بيضيف جهة اتصال في المكان المختار. الجهاز (من غير اسم حساب) بيتعمل في الحساب
+/// الافتراضي الأول وبعدين يتنقل للجهاز.
+Future<String> createInTarget(Contact contact, Target target) async {
+  final account = target.account;
+  if (account != null) {
+    return FlutterContacts.create(contact, account: account);
+  }
+  final id = await FlutterContacts.create(contact);
+  final res = await copyContactTo(id, target.type, target.name, true,
+      newestOnly: true);
+  if (res['ok'] != true) {
+    unawaited(logError('createInTarget ${target.label}: ${res['code']} ${res['message']}', null));
+  }
+  return id;
 }
 
 /// بيفتح شاشة اختيار ملف ويرجع محتواه (vCard).
@@ -602,6 +943,7 @@ void main() {
 
   WidgetsBinding.instance.platformDispatcher.onError = (error, stack) {
     logError(error.toString(), stack);
+    showAppError(error);
     return true;
   };
 
@@ -632,9 +974,22 @@ void main() {
         prefsBool('dark', false) ? ThemeMode.dark : ThemeMode.light;
     runApp(const A2RApp());
   }, (error, stack) {
+    // منعيدش تشغيل التطبيق: بنسجل الخطأ ونوريه بس.
     logError(error.toString(), stack);
-    runApp(const A2RApp());
+    showAppError(error);
   });
+}
+
+final GlobalKey<ScaffoldMessengerState> kMessenger =
+    GlobalKey<ScaffoldMessengerState>();
+
+void showAppError(Object error) {
+  try {
+    kMessenger.currentState?.showSnackBar(SnackBar(
+      content: Text('حصل خطأ واتسجل في «سجل الأخطاء»: $error',
+          maxLines: 3, overflow: TextOverflow.ellipsis),
+    ));
+  } catch (_) {}
 }
 
 class A2RApp extends StatelessWidget {
@@ -647,6 +1002,7 @@ class A2RApp extends StatelessWidget {
       builder: (context, mode, _) {
         return MaterialApp(
           title: 'A2R Contacts',
+          scaffoldMessengerKey: kMessenger,
           debugShowCheckedModeBanner: false,
           theme: buildTheme(false),
           darkTheme: buildTheme(true),
@@ -692,6 +1048,11 @@ class _HomePageState extends State<HomePage> {
   bool _busy = false;
   List<SimInfo> _sims = const [];
   bool _simNeedsPermission = false;
+  bool _phoneAsked = false;
+  List<CRow>? _simRows;
+  bool _simDirty = true;
+  bool _simDirectOk = false;
+  List<Map<String, dynamic>> _undoPlan = [];
   bool _moving = false;
   int _moveDone = 0;
   int _moveTotal = 0;
@@ -732,6 +1093,7 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     unawaited(_checkUpdate());
+    unawaited(_loadUndo());
     final ok = await _ensurePermission();
     if (!ok) {
       if (!mounted) return;
@@ -787,6 +1149,10 @@ class _HomePageState extends State<HomePage> {
       await sink.flush();
       await sink.close();
       sink = null;
+      if (!_cancelDownload && total > 0 && received != total) {
+        if (target.existsSync()) target.deleteSync();
+        throw 'الملف نزل ناقص (${mbText(received)} من ${mbText(total)})';
+      }
       if (_cancelDownload) {
         if (target.existsSync()) target.deleteSync();
         if (!mounted) return;
@@ -820,7 +1186,41 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// قبل التسطيب: نتأكد إن الملف APK لنفس التطبيق، أحدث، وبنفس التوقيع.
+  Future<bool> _verifyApk(String path) async {
+    Map<String, dynamic> res;
+    try {
+      res = _asMap(await kContactsChannel.invokeMethod('verifyApk', {'path': path}));
+    } catch (e) {
+      res = {'ok': false, 'code': 'error', 'message': '$e'};
+    }
+    if (res['ok'] == true) return true;
+    unawaited(logError('verifyApk: ${res['code']} ${res['message']}', null));
+    try {
+      final file = File(path);
+      if (file.existsSync()) file.deleteSync();
+    } catch (_) {}
+    if (!mounted) return false;
+    setState(() {
+      _downloadReady = false;
+      _updateError = 'الملف مش هيتسطب: ${res['message']}';
+    });
+    return false;
+  }
+
   Future<void> _installApk(String path) async {
+    if (!await _verifyApk(path)) return;
+    try {
+      final allowed =
+          await kContactsChannel.invokeMethod<bool>('canInstall') ?? true;
+      if (!allowed) {
+        if (!mounted) return;
+        setState(() => _updateError =
+            'اسمح للتطبيق إنه يسطّب من الشاشة اللي هتفتح، وبعدين دوس «تسطيب» تاني.');
+        await kContactsChannel.invokeMethod('openInstallSettings');
+        return;
+      }
+    } catch (_) {}
     try {
       final name = path.split('/').last;
       await AndroidIntent(
@@ -888,12 +1288,30 @@ class _HomePageState extends State<HomePage> {
       });
       final raw = contacts.map((c) => c.toJson()).toList();
       var rows = await compute(buildRowsFromJson, raw);
-      final hasSim =
-          rows.any((r) => r.accountType.toLowerCase().contains('sim'));
-      if (hasSim) {
-        if (_sims.isEmpty) _sims = await loadSims();
-        _simNeedsPermission = _sims.isEmpty;
-        if (_sims.isNotEmpty) rows = rows.map(_withSimLabel).toList();
+      // إذن الهاتف بيتطلب مرة واحدة في كل تشغيل، حتى لو مفيش أسماء شريحة ظاهرة.
+      if (!_phoneAsked) {
+        _phoneAsked = true;
+        _sims = await loadSims();
+      }
+      _simNeedsPermission = _sims.isEmpty;
+      if (_simDirty || _simRows == null) await _readSimRows();
+      final simRows = _simRows ?? const <CRow>[];
+      if (_simDirectOk && simRows.isNotEmpty) {
+        // الأسماء اتقرت من الشريحة نفسها، فنشيل نسخة النظام عشان متتكررش
+        // (أرقام الخدمة SDN بتفضل لأنها مش من ضمن الأسماء).
+        rows = rows.where((r) {
+          if (!isSimType(r.accountType) || r.accountType == kSimRowType) return true;
+          final n = r.accountName.toLowerCase();
+          return n.contains('sdn') || n.contains('fdn');
+        }).toList();
+      }
+      if (_sims.isNotEmpty) rows = rows.map(_withSimLabel).toList();
+      if (simRows.isNotEmpty) {
+        rows = [...rows, ...simRows]..sort((a, b) {
+            final byName = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+            if (byName != 0) return byName;
+            return a.number.compareTo(b.number);
+          });
       }
       if (!mounted) return;
       final counts = <String, int>{};
@@ -918,13 +1336,63 @@ class _HomePageState extends State<HomePage> {
         }
         _applyFilter();
       });
-    } catch (e) {
+    } catch (e, s) {
+      unawaited(logError('load: $e', s));
       if (!mounted) return;
       setState(() {
         _loading = false;
         _status = 'حصل خطأ في قراءة جهات الاتصال: $e';
       });
     }
+  }
+
+  /// بيقرا الأسماء من كل شريحة لوحدها (SIM 1 و SIM 2 كل واحدة باسمها).
+  Future<void> _readSimRows() async {
+    final rows = <CRow>[];
+    var allOk = true;
+    final info = await simAdnInfo();
+    if (!info.usable) {
+      _simRows = rows;
+      _simDirectOk = false;
+      _simDirty = false;
+      return;
+    }
+    for (final file in info.files) {
+      final subId = (file['subscriptionId'] as num?)?.toInt() ?? -1;
+      final slot = (file['slot'] as num?)?.toInt() ?? 0;
+      var label = 'SIM ${slot + 1}';
+      for (var i = 0; i < _sims.length; i++) {
+        if (_sims[i].slot == slot) label = simTitle(_sims[i], i);
+      }
+      final res = await simReadRecords(subId);
+      if (res['ok'] != true) {
+        allOk = false;
+        unawaited(logError(
+            'simRead SIM ${slot + 1}: ${res['code']} ${res['message']}', null));
+        continue;
+      }
+      final records = (res['records'] as List?) ?? const [];
+      var index = 0;
+      for (final item in records) {
+        if (item is! Map) continue;
+        final number = ((item['number'] as String?) ?? '').trim();
+        final name = ((item['name'] as String?) ?? '').trim();
+        if (number.isEmpty && name.isEmpty) continue;
+        final record = (item['record'] as num?)?.toInt() ?? -1;
+        index++;
+        rows.add(CRow(
+          contactId: 'sim:$subId:$record:$index',
+          name: name.isEmpty ? 'بدون اسم' : name,
+          number: number,
+          accountLabel: label,
+          accountType: kSimRowType,
+          accountName: label,
+        ));
+      }
+    }
+    _simRows = rows;
+    _simDirectOk = allOk;
+    _simDirty = false;
   }
 
   void _applyFilter() {
@@ -1009,26 +1477,52 @@ class _HomePageState extends State<HomePage> {
 
   // -------------------------------------------------------- النسخ الاحتياطي
 
-  String _vcard(List<CRow> rows) {
-    String esc(String v) => v
-        .replaceAll('\\', '\\\\')
-        .replaceAll(';', '\\;')
-        .replaceAll(',', '\\,')
-        .replaceAll('\n', '\\n');
-    final buffer = StringBuffer();
-    for (final row in rows) {
-      buffer.writeln('BEGIN:VCARD');
-      buffer.writeln('VERSION:3.0');
-      buffer.writeln('N:${esc(_unnamed(row) ? '' : row.name)};;;;');
-      buffer.writeln(
-          'FN:${esc(_unnamed(row) ? row.number : row.name)}');
-      if (row.number.isNotEmpty) {
-        buffer.writeln('TEL;TYPE=CELL:${esc(row.number)}');
-      }
-      buffer.writeln('NOTE:${esc('الحساب: ${row.accountLabel}')}');
-      buffer.writeln('END:VCARD');
+  /// بيجيب جهات الاتصال كاملة (كل البيانات والصورة) عشان النسخة الاحتياطية.
+  Future<List<Contact>> _fullContacts(Iterable<String> ids) async {
+    final wanted = ids.where((id) => !isSimRowId(id)).toSet();
+    if (wanted.isEmpty) return [];
+    if (wanted.length > 25) {
+      final all =
+          await FlutterContacts.getAll(properties: ContactProperties.all);
+      return all.where((c) => wanted.contains(c.id)).toList();
     }
-    return buffer.toString();
+    final out = <Contact>[];
+    for (final id in wanted) {
+      final c = await FlutterContacts.get(id, properties: ContactProperties.all);
+      if (c != null) out.add(c);
+    }
+    return out;
+  }
+
+  String _primaryAccountKey(Contact c) {
+    final accounts = [...?c.metadata?.accounts]
+      ..sort((a, b) => accountPriority(a.type).compareTo(accountPriority(b.type)));
+    if (accounts.isEmpty) return '';
+    return '${accounts.first.type}|${accounts.first.name}';
+  }
+
+  /// vCard كامل: جهة واحدة لكل جهة اتصال (مش لكل رقم)، بالصورة وكل البيانات،
+  /// ومعاها الحساب في X-A2R-ACCOUNT عشان الاسترجاع يرجعها مكانها.
+  Future<String> _vcard(List<CRow> rows) async {
+    final contacts = await _fullContacts(rows.map((r) => r.contactId));
+    final out = <Contact>[];
+    for (final c in contacts) {
+      final copy = cleanContact(c);
+      final key = _primaryAccountKey(c);
+      if (key.isNotEmpty) {
+        copy.extras = [VCardExtra(name: kAccountExtra, value: key)];
+      }
+      out.add(copy);
+    }
+    for (final row in rows.where((r) => isSimRowId(r.contactId))) {
+      final c = Contact(
+        name: _unnamed(row) ? null : Name(first: row.name),
+        phones: [if (row.number.isNotEmpty) Phone(number: row.number)],
+      );
+      c.extras = [VCardExtra(name: kAccountExtra, value: '$kSimRowType|${row.accountLabel}')];
+      out.add(c);
+    }
+    return FlutterContacts.vCard.exportAll(out);
   }
 
   Future<String?> _saveBackup(List<CRow> rows) async {
@@ -1041,9 +1535,10 @@ class _HomePageState extends State<HomePage> {
           .split('.')
           .first;
       final file = File('${dir.path}/A2R-Contacts-$stamp.vcf');
-      await file.writeAsString(_vcard(rows), encoding: utf8);
+      await file.writeAsString(await _vcard(rows), encoding: utf8);
       return file.path;
-    } catch (e) {
+    } catch (e, s) {
+      unawaited(logError('backup: $e', s));
       return null;
     }
   }
@@ -1149,9 +1644,9 @@ class _HomePageState extends State<HomePage> {
         if (key != null) existing.add(key);
       }
       pending.add({
+        ...entry,
         'name': name,
         'numbers': numbers,
-        'note': entry['note'],
       });
     }
     if (!mounted) return;
@@ -1187,11 +1682,11 @@ class _HomePageState extends State<HomePage> {
   Future<void> _addEntries(
       List<Map<String, dynamic>> pending, String sourceName) async {
     if (pending.isEmpty) return;
-    List<Account> accounts = [];
+    var targets = <Target>[];
+    Target? fallback;
     try {
-      accounts = (await FlutterContacts.accounts.getAll())
-          .where((a) => !a.type.toLowerCase().contains('sim'))
-          .toList();
+      targets = await loadTargets();
+      fallback = await defaultTarget(targets);
     } catch (_) {}
     if (!mounted) return;
 
@@ -1201,33 +1696,58 @@ class _HomePageState extends State<HomePage> {
     });
     var done = 0;
     var failed = 0;
+    final reasons = <String>{};
     for (final item in pending) {
-      final name = (item['name'] as String).trim();
-      final numbers = (item['numbers'] as List).cast<String>();
-      final note = (item['note'] as String).trim();
-      Account? account;
-      final marker = note.indexOf('الحساب:');
-      if (marker >= 0) {
-        final label = note.substring(marker + 'الحساب:'.length).trim();
-        for (final candidate in accounts) {
-          if (accountLabelOf(candidate.type, candidate.name) == label) {
-            account = candidate;
-            break;
+      final name = ((item['name'] as String?) ?? '').trim();
+      final numbers = ((item['numbers'] as List?) ?? const []).cast<String>();
+      final note = ((item['note'] as String?) ?? '').trim();
+      final account = ((item['account'] as String?) ?? '').trim();
+      Target? target;
+      if (account.isNotEmpty) {
+        final type = account.split('|').first;
+        for (final t in targets) {
+          if (t.key == account) target = t;
+        }
+        if (target == null && isLocalType(type) && type != kSimRowType) {
+          for (final t in targets) {
+            if (t.isLocal) target = t;
           }
         }
       }
-      account ??= accounts.isEmpty ? null : accounts.first;
-      try {
-        await FlutterContacts.create(
-          Contact(
-            name: Name(first: name.isEmpty ? numbers.first : name),
-            phones: [for (final number in numbers) Phone(number: number)],
-          ),
-          account: account,
+      final marker = note.indexOf('الحساب:');
+      if (target == null && marker >= 0) {
+        final label = note.substring(marker + 'الحساب:'.length).trim();
+        for (final t in targets) {
+          if (t.label == label) target = t;
+        }
+      }
+      target ??= fallback;
+      final wanted = numbers.map(duplicateKey).toSet();
+      var contact = item['contact'] as Contact?;
+      if (contact != null) {
+        // الأرقام اللي موجودة عندك أصلاً متتضافش تاني.
+        contact = contact.copyWith(
+          phones: contact.phones
+              .where((p) => wanted.contains(duplicateKey(p.number)))
+              .toList(),
         );
+      } else {
+        contact = Contact(
+          name: name.isEmpty ? null : Name(first: name),
+          phones: [for (final number in numbers) Phone(number: number)],
+        );
+      }
+      try {
+        if (target == null) {
+          await FlutterContacts.create(contact);
+        } else {
+          await createInTarget(contact, target);
+        }
         done++;
-      } catch (_) {
+      } catch (e, s) {
         failed++;
+        reasons.add('$e');
+        unawaited(logError('add from $sourceName: $e', s));
       }
       if (!mounted) return;
       setState(() => _status = 'بيضيف ${done + failed} من ${pending.length}');
@@ -1238,7 +1758,43 @@ class _HomePageState extends State<HomePage> {
       _status = 'اتضاف $done اسم من $sourceName'
           '${failed > 0 ? ' · فشل $failed' : ''}';
     });
+    if (failed > 0) {
+      await _resultDialog(
+        'حصلت مشكلة في الإضافة',
+        ['اتضاف $done', 'فشل $failed', 'السبب: ${reasons.take(3).join(' / ')}'],
+      );
+    }
     await _load(showSpinner: false);
+  }
+
+  /// نافذة نتيجة واضحة: اتعمل كام، فشل كام، وليه.
+  Future<void> _resultDialog(String title, List<String> lines) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final line in lines.where((l) => l.trim().isNotEmpty))
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(line, style: const TextStyle(fontSize: 13)),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('تمام'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _saveNamesFile() async {
@@ -1254,7 +1810,8 @@ class _HomePageState extends State<HomePage> {
         .split('.')
         .first;
     setState(() => _status = 'بيجهز ملف الأسماء...');
-    final uri = await saveVcfFile('A2R-Contacts-$stamp.vcf', _vcard(_all));
+    final uri =
+        await saveVcfFile('A2R-Contacts-$stamp.vcf', await _vcard(_all));
     if (!mounted) return;
     setState(() => _status = uri == null
         ? 'مفيش ملف اتحفظ.'
@@ -1263,6 +1820,21 @@ class _HomePageState extends State<HomePage> {
 
   // -------------------------------------------------------- الحذف والتراجع
 
+  /// الجهات اللي متعلّم منها جزء من أرقامها بس.
+  Set<String> _partialContacts(List<CRow> rows) {
+    final picked = <String, int>{};
+    for (final row in rows) {
+      if (isSimRowId(row.contactId)) continue;
+      picked[row.contactId] = (picked[row.contactId] ?? 0) + 1;
+    }
+    final out = <String>{};
+    for (final entry in picked.entries) {
+      final total = _all.where((r) => r.contactId == entry.key).length;
+      if (entry.value < total) out.add(entry.key);
+    }
+    return out;
+  }
+
   Future<void> _confirmDelete() async {
     final rows = _selectedRows;
     if (rows.isEmpty) {
@@ -1270,11 +1842,13 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final contacts = rows.map((r) => r.contactId).toSet().length;
-    final extra = contacts < rows.length
-        ? ' أي رقم تاني على نفس الجهة هيتحذف معاها.'
+    final partial = _partialContacts(rows);
+    final extra = partial.isNotEmpty
+        ? ' في ${partial.length} جهة متعلّم منها رقم من كذا رقم: «احذف المعلّم بس» '
+            'هيشيل الأرقام دي بس والجهة تفضل بباقي أرقامها.'
         : '';
     final dark = _dark;
-    final ok = await showDialog<bool>(
+    final choice = await showDialog<int>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('حذف ${rows.length} رقم'),
@@ -1329,20 +1903,70 @@ class _HomePageState extends State<HomePage> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(context, 0),
             child: const Text('إلغاء'),
           ),
+          if (partial.isNotEmpty)
+            TextButton(
+              onPressed: () => Navigator.pop(context, 2),
+              child: const Text('احذف الجهة كلها',
+                  style: TextStyle(color: kRed)),
+            ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('احذف', style: TextStyle(color: kRed)),
+            onPressed: () => Navigator.pop(context, 1),
+            child: Text(partial.isNotEmpty ? 'احذف المعلّم بس' : 'احذف',
+                style: const TextStyle(color: kRed)),
           ),
         ],
       ),
     );
-    if (ok == true) await _doDelete(rows);
+    if (choice == 1) await _doDelete(rows, numbersOnly: true);
+    if (choice == 2) await _doDelete(rows);
   }
 
-  Future<void> _doDelete(List<CRow> rows) async {
+  Future<File> _undoFile() async {
+    final dir = await getApplicationDocumentsDirectory();
+    return File('${dir.path}/undo.json');
+  }
+
+  Future<void> _saveUndo() async {
+    try {
+      final file = await _undoFile();
+      if (_undoPlan.isEmpty) {
+        if (file.existsSync()) file.deleteSync();
+        return;
+      }
+      await file.writeAsString(jsonEncode({
+        'count': _lastDeleted.length,
+        'backup': _lastBackup,
+        'plan': _undoPlan,
+      }));
+    } catch (e, s) {
+      unawaited(logError('undo save: $e', s));
+    }
+  }
+
+  int _undoCount = 0;
+
+  Future<void> _loadUndo() async {
+    try {
+      final file = await _undoFile();
+      if (!file.existsSync()) return;
+      final map = jsonDecode(await file.readAsString()) as Map;
+      final plan = ((map['plan'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((m) => Map<String, dynamic>.from(m))
+          .toList();
+      if (plan.isEmpty || !mounted) return;
+      setState(() {
+        _undoPlan = plan;
+        _undoCount = (map['count'] as num?)?.toInt() ?? plan.length;
+        _lastBackup = map['backup'] as String?;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _doDelete(List<CRow> rows, {bool numbersOnly = false}) async {
     setState(() {
       _busy = true;
       _status = 'بيعمل نسخة وبيمسح...';
@@ -1355,70 +1979,187 @@ class _HomePageState extends State<HomePage> {
       });
       return;
     }
-    try {
-      final ids = rows.map((r) => r.contactId).toSet().toList();
-      await FlutterContacts.deleteAll(ids);
-      if (!mounted) return;
-      setState(() {
-        _lastDeleted = rows;
-        _lastBackup = backup;
-        _selected.clear();
-        _busy = false;
-        _status = 'اتحذف ${ids.length} جهة اتصال · النسخة: $backup';
-      });
-      await _load(showSpinner: false);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _status = 'حصل خطأ في الحذف: $e';
-      });
+    final plan = <Map<String, dynamic>>[];
+    final reasons = <String>{};
+    var failed = 0;
+    var deletedContacts = 0;
+    var deletedNumbers = 0;
+    var touchedSim = false;
+    final partial = numbersOnly ? _partialContacts(rows) : <String>{};
+    final byContact = <String, List<CRow>>{};
+    for (final row in rows) {
+      byContact.putIfAbsent(row.contactId, () => []).add(row);
     }
+    final fullIds = <String>[];
+    for (final entry in byContact.entries) {
+      final id = entry.key;
+      if (isSimRowId(id)) {
+        touchedSim = true;
+        for (final row in entry.value) {
+          final name = _unnamed(row) ? '' : row.name;
+          final res = await simDeleteRecord(
+              simRowSub(id), simRowRecord(id), name, row.number);
+          if (res['ok'] == true) {
+            deletedNumbers++;
+            plan.add({
+              'kind': 'sim',
+              'subId': simRowSub(id),
+              'name': name,
+              'number': row.number,
+            });
+          } else {
+            failed++;
+            reasons.add('${simReason('${res['code']}')}: ${res['message']}');
+            unawaited(logError('simDelete: ${res['code']} ${res['message']}', null));
+          }
+        }
+        continue;
+      }
+      if (partial.contains(id)) {
+        for (final row in entry.value) {
+          Map<String, dynamic> res;
+          try {
+            res = _asMap(await kContactsChannel.invokeMethod(
+                'deletePhone', {'contactId': id, 'number': row.number}));
+          } catch (e) {
+            res = {'ok': false, 'code': 'error', 'message': '$e'};
+          }
+          if (res['ok'] == true) {
+            deletedNumbers++;
+            plan.add({'kind': 'phones', 'rows': res['rows']});
+          } else {
+            failed++;
+            reasons.add('${res['message']}');
+            unawaited(logError('deletePhone: ${res['code']} ${res['message']}', null));
+          }
+        }
+        continue;
+      }
+      fullIds.add(id);
+    }
+    if (fullIds.isNotEmpty) {
+      try {
+        final contacts = await _fullContacts(fullIds);
+        final fullPlan = [
+          for (final c in contacts)
+            {
+              'kind': 'full',
+              'contact': c.toJson(),
+              'account': _primaryAccountKey(c),
+            },
+        ];
+        await FlutterContacts.deleteAll(fullIds);
+        plan.addAll(fullPlan);
+        deletedContacts += fullIds.length;
+      } catch (e, s) {
+        failed += fullIds.length;
+        reasons.add('$e');
+        unawaited(logError('delete: $e', s));
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _lastDeleted = rows;
+      _undoPlan = plan;
+      _undoCount = rows.length;
+      _lastBackup = backup;
+      _selected.clear();
+      _busy = false;
+      if (touchedSim) _simDirty = true;
+      _status = 'اتحذف'
+          '${deletedContacts > 0 ? ' $deletedContacts جهة اتصال' : ''}'
+          '${deletedNumbers > 0 ? ' $deletedNumbers رقم' : ''}'
+          '${failed > 0 ? ' · فشل $failed' : ''} · النسخة: $backup';
+    });
+    await _saveUndo();
+    if (failed > 0) {
+      await _resultDialog('الحذف مكملش كله', [
+        'اتحذف ${deletedContacts + deletedNumbers}',
+        'فشل $failed',
+        'السبب: ${reasons.take(3).join(' / ')}',
+      ]);
+    }
+    await _load(showSpinner: false);
   }
 
   Future<void> _undoDelete() async {
-    final rows = _lastDeleted;
-    if (rows.isEmpty) return;
+    final plan = _undoPlan;
+    if (plan.isEmpty) return;
     setState(() {
       _busy = true;
       _status = 'بيرجع الأسماء...';
     });
     var restored = 0;
     var failed = 0;
-    final grouped = <String, List<CRow>>{};
-    for (final row in rows) {
-      grouped.putIfAbsent(row.contactId, () => []).add(row);
-    }
-    for (final group in grouped.values) {
-      final first = group.first;
-      final contact = Contact(
-        name: Name(first: first.name),
-        phones: [
-          for (final row in group)
-            if (row.number.isNotEmpty) Phone(number: row.number),
-        ],
-      );
+    final reasons = <String>{};
+    var targets = <Target>[];
+    Target? fallback;
+    try {
+      targets = await loadTargets();
+      fallback = await defaultTarget(targets);
+    } catch (_) {}
+    for (final item in plan) {
       try {
-        Account? account;
-        if (first.accountType.isNotEmpty) {
-          account = Account(
-            id: '',
-            name: first.accountName,
-            type: first.accountType,
-          );
+        switch (item['kind']) {
+          case 'full':
+            final contact = cleanContact(
+                Contact.fromJson(Map<String, dynamic>.from(item['contact'] as Map)));
+            final key = (item['account'] as String?) ?? '';
+            final type = key.split('|').first;
+            Target? target;
+            for (final t in targets) {
+              if (t.key == key) target = t;
+            }
+            if (target == null && key.isNotEmpty && isLocalType(type)) {
+              for (final t in targets) {
+                if (t.isLocal) target = t;
+              }
+            }
+            target ??= fallback;
+            if (target == null) {
+              await FlutterContacts.create(contact);
+            } else {
+              await createInTarget(contact, target);
+            }
+          case 'phones':
+            final res = _asMap(await kContactsChannel
+                .invokeMethod('addPhones', {'rows': item['rows']}));
+            if (res['ok'] != true) throw '${res['message']}';
+          case 'sim':
+            final res = await simCopyRecord(
+              (item['subId'] as num?)?.toInt() ?? -1,
+              (item['name'] as String?) ?? '',
+              (item['number'] as String?) ?? '',
+            );
+            if (res['ok'] != true) {
+              throw '${simReason('${res['code']}')}: ${res['message']}';
+            }
+            _simDirty = true;
         }
-        await FlutterContacts.create(contact, account: account);
         restored++;
-      } catch (_) {
+      } catch (e, s) {
         failed++;
+        reasons.add('$e');
+        unawaited(logError('undo: $e', s));
       }
     }
     if (!mounted) return;
     setState(() {
       _busy = false;
       _lastDeleted = [];
-      _status = 'رجع $restored جهة اتصال${failed > 0 ? ' · فشل $failed' : ''}';
+      _undoPlan = [];
+      _undoCount = 0;
+      _status = 'رجع $restored${failed > 0 ? ' · فشل $failed' : ''}';
     });
+    await _saveUndo();
+    if (failed > 0) {
+      await _resultDialog('التراجع مكملش كله', [
+        'رجع $restored',
+        'فشل $failed',
+        'السبب: ${reasons.take(3).join(' / ')}',
+        if (_lastBackup != null) 'النسخة لسه موجودة: $_lastBackup',
+      ]);
+    }
     await _load(showSpinner: false);
   }
 
@@ -1464,6 +2205,7 @@ class _HomePageState extends State<HomePage> {
   // -------------------------------------------------------- خيارات السطر
 
   Future<Contact?> _fetchFull(String id) async {
+    if (isSimRowId(id)) return null;
     return FlutterContacts.get(
       id,
       properties: {
@@ -1499,9 +2241,14 @@ class _HomePageState extends State<HomePage> {
       _status = 'بيحفظ التعديلات...';
     });
     try {
+      final name = edit.name.trim();
+      final target = edit.moveTo;
+      if (isSimRowId(row.contactId)) {
+        await _applySimEdit(row, edit);
+        return;
+      }
       final contact = await _fetchFull(row.contactId);
       if (contact == null) throw 'الجهة مش موجودة';
-      final name = edit.name.trim();
       final phones = <Phone>[];
       for (var i = 0; i < edit.numbers.length; i++) {
         final number = edit.numbers[i].trim();
@@ -1516,39 +2263,32 @@ class _HomePageState extends State<HomePage> {
       if (edit.photoBytes != null) {
         photo = Photo(thumbnail: edit.photoBytes, fullSize: edit.photoBytes);
       }
-      final target = edit.moveTo;
-      final targetLabel =
-          target == null ? null : accountLabelOf(target.type, target.name);
-      if (target != null && targetLabel != row.accountLabel) {
+      // التعديل بيتحفظ على الجهة نفسها الأول.
+      await FlutterContacts.update(
+        contact.copyWith(
+          name: name.isEmpty
+              ? (contact.name ?? (_unnamed(row) ? null : Name(first: _title(row))))
+              : Name(first: name),
+          phones: phones,
+          photo: photo,
+          clearPhoto: edit.removePhoto && edit.photoBytes == null,
+        ),
+      );
+      if (target != null && target.label != row.accountLabel && !target.sim) {
         final backup = await _saveBackup([row]);
         if (backup == null) throw 'مش قادر أعمل النسخة الاحتياطية';
-        await FlutterContacts.create(
-          Contact(
-            name: Name(
-              first: name.isEmpty
-                  ? (phones.isEmpty ? row.number : phones.first.number)
-                  : name,
-            ),
-            phones: phones,
-            photo: photo,
-          ),
-          account: target,
-        );
-        await FlutterContacts.delete(row.contactId);
+        final res =
+            await copyContactTo(row.contactId, target.type, target.name, true);
+        if (res['ok'] != true) {
+          unawaited(logError('move ${target.label}: ${res['code']} ${res['message']}', null));
+          throw '${simReason('${res['code']}')}: ${res['message']}';
+        }
         if (!mounted) return;
         setState(() {
           _busy = false;
-          _status = 'اتحفظ واتنقل على «$targetLabel» · النسخة: $backup';
+          _status = 'اتحفظ واتنقل على «${target.label}» · النسخة: $backup';
         });
       } else {
-        await FlutterContacts.update(
-          contact.copyWith(
-            name: Name(first: name.isEmpty ? _title(row) : name),
-            phones: phones,
-            photo: photo,
-            clearPhoto: edit.removePhoto && edit.photoBytes == null,
-          ),
-        );
         if (!mounted) return;
         setState(() {
           _busy = false;
@@ -1556,13 +2296,65 @@ class _HomePageState extends State<HomePage> {
         });
       }
       await _load(showSpinner: false);
-    } catch (e) {
+    } catch (e, s) {
+      unawaited(logError('edit: $e', s));
       if (!mounted) return;
       setState(() {
         _busy = false;
         _status = 'مش عارف يحفظ: $e';
       });
     }
+  }
+
+  /// تعديل اسم على الشريحة، أو نقله من الشريحة لحساب.
+  Future<void> _applySimEdit(CRow row, ContactEdit edit) async {
+    final subId = simRowSub(row.contactId);
+    final record = simRowRecord(row.contactId);
+    final oldName = _unnamed(row) ? '' : row.name;
+    final numbers = edit.numbers.where((n) => n.trim().isNotEmpty).toList();
+    final target = edit.moveTo;
+    if (target != null && !target.sim) {
+      final backup = await _saveBackup([row]);
+      if (backup == null) throw 'مش قادر أعمل النسخة الاحتياطية';
+      await createInTarget(
+        Contact(
+          name: edit.name.trim().isEmpty ? null : Name(first: edit.name.trim()),
+          phones: [for (final n in numbers) Phone(number: n.trim())],
+          photo: edit.photoBytes == null
+              ? null
+              : Photo(thumbnail: edit.photoBytes, fullSize: edit.photoBytes),
+        ),
+        target,
+      );
+      final res = await simDeleteRecord(subId, record, oldName, row.number);
+      _simDirty = true;
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _status = res['ok'] == true
+            ? 'اتنقل على «${target.label}» · النسخة: $backup'
+            : 'اتنسخ على «${target.label}» بس متمسحش من الشريحة: ${res['message']}';
+      });
+      await _load(showSpinner: false);
+      return;
+    }
+    final newNumber = numbers.isEmpty ? row.number : numbers.first.trim();
+    final res = await simUpdateRecord(
+        subId, record, oldName, row.number, edit.name.trim(), newNumber);
+    _simDirty = true;
+    if (res['ok'] != true) {
+      unawaited(logError('simUpdate: ${res['code']} ${res['message']}', null));
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _status = res['ok'] == true
+          ? (res['shortened'] == true
+              ? 'اتحفظ على الشريحة، واتقص الاسم عشان مساحة الشريحة'
+              : 'اتحفظت التعديلات')
+          : 'مش عارف يحفظ على الشريحة: ${simReason('${res['code']}')} · ${res['message']}';
+    });
+    await _load(showSpinner: false);
   }
 
   Future<void> _call(String number) async {
@@ -1656,6 +2448,19 @@ class _HomePageState extends State<HomePage> {
     );
     if (name == null || name.isEmpty) return;
     setState(() => _status = 'بيعدل الاسم...');
+    if (isSimRowId(row.contactId)) {
+      final res = await simUpdateRecord(simRowSub(row.contactId),
+          simRowRecord(row.contactId), '', row.number, name, row.number);
+      _simDirty = true;
+      if (res['ok'] != true) {
+        unawaited(logError('simUpdate: ${res['code']} ${res['message']}', null));
+      }
+      setState(() => _status = res['ok'] == true
+          ? 'اتغير الاسم لـ ${res['name'] ?? name}'
+          : 'مش عارف يعدل الاسم: ${simReason('${res['code']}')} · ${res['message']}');
+      await _load(showSpinner: false);
+      return;
+    }
     try {
       final contact = await _fetchFull(row.contactId);
       if (contact == null) throw 'الجهة مش موجودة';
@@ -1668,8 +2473,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// صف شريحة واحدة في نافذة اختيار الشريحة.
-  /// مفيش أرقام مساحة هنا بالقصد: أرقام السعة اللي بتيجي من النظام
-  /// مش حقيقية على أجهزة كتير، فالاعتماد على محاولة الكتابة نفسها.
+  /// العدد اللي ظاهر هو الأسماء اللي اتقرت فعلاً من الشريحة (مش أرقام سعة النظام).
   Widget _simChoiceRow({
     required Map<String, dynamic> file,
     required bool selected,
@@ -1677,6 +2481,10 @@ class _HomePageState extends State<HomePage> {
   }) {
     final scheme = Theme.of(context).colorScheme;
     final slot = ((file['slot'] as num?)?.toInt() ?? 0) + 1;
+    final subId = (file['subscriptionId'] as num?)?.toInt() ?? -1;
+    final onSim = (_simRows ?? const <CRow>[])
+        .where((r) => r.contactId.startsWith('sim:$subId:'))
+        .length;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Material(
@@ -1703,6 +2511,13 @@ class _HomePageState extends State<HomePage> {
                   'SIM $slot',
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
+                if (_simDirectOk) ...[
+                  const SizedBox(width: 8),
+                  Text(
+                    'عليها $onSim اسم',
+                    style: TextStyle(fontSize: 12, color: scheme.outline),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1723,26 +2538,14 @@ class _HomePageState extends State<HomePage> {
     final info = await simAdnInfo();
     if (!mounted) return;
     setState(() => _status = '');
-    if (!info.supported) {
-      await showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('النسخ على الشريحة'),
-          content: const Text(
-              'النسخ على الشريحة متاح من أندرويد 12 وأحدث. جهازك أقدم من كده، '
-              'ومفيش طريقة تانية معتمدة تكتب على الشريحة.'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('تمام'),
-            ),
-          ],
-        ),
-      );
-      return;
-    }
-    if (info.files.isEmpty) {
-      setState(() => _status = 'مفيش شريحة متاحة للكتابة على الجهاز.');
+    if (!info.usable) {
+      await _resultDialog('النسخ على الشريحة', [
+        info.supported || info.legacy
+            ? 'مفيش شريحة متاحة للكتابة على الجهاز.'
+            : 'مش قادر يوصل للشريحة.',
+        if (_sims.isEmpty) 'لو رفضت إذن الهاتف، اسمح بيه من إعدادات التطبيق وجرب تاني.',
+        if (info.error.isNotEmpty) 'السبب: ${info.error}',
+      ]);
       return;
     }
     final total = rows.length;
@@ -1811,103 +2614,215 @@ class _HomePageState extends State<HomePage> {
     if (picked == null || !mounted) return;
     final slot = ((picked['slot'] as num?)?.toInt() ?? 0) + 1;
     final subscriptionId = (picked['subscriptionId'] as num?)?.toInt() ?? -1;
+    await _runSimCopy(rows, subscriptionId, 'SIM $slot');
+  }
+
+  /// بينسخ (أو بينقل) الأرقام على الشريحة واحد واحد، والتقدم ظاهر،
+  /// وفي الآخر نافذة فيها اتعمل كام وفشل كام وليه.
+  Future<void> _runSimCopy(List<CRow> rows, int subscriptionId, String label,
+      {bool move = false}) async {
+    String? backup;
+    if (move) {
+      setState(() => _status = 'بيعمل نسخة...');
+      backup = await _saveBackup(rows);
+      if (backup == null) {
+        if (!mounted) return;
+        setState(() =>
+            _status = 'مفيش حاجة اتنقلت: مش قادر أعمل النسخة الاحتياطية.');
+        return;
+      }
+    }
+    if (!mounted) return;
     setState(() {
       _busy = true;
       _moving = true;
-      _progressLabel = 'بينسخ على الشريحة';
+      _progressLabel = move ? 'بينقل على الشريحة' : 'بينسخ على الشريحة';
       _moveDone = 0;
       _moveTotal = rows.length;
-      _status = 'بينسخ على الشريحة...';
+      _status = move ? 'بينقل على الشريحة...' : 'بينسخ على الشريحة...';
     });
     var done = 0;
     var failed = 0;
+    var shortened = 0;
     var streak = 0;
     var stop = '';
+    final reasons = <String, int>{};
+    final copied = <CRow>[];
     for (final row in rows) {
       final name = _unnamed(row) ? '' : row.name.trim();
       final res = await simCopyRecord(subscriptionId, name, row.number.trim());
-      if (res == 'ok') {
+      final code = '${res['code']}';
+      if (res['ok'] == true) {
         done++;
         streak = 0;
-      } else if (res == 'full') {
-        stop = 'full';
-        break;
+        copied.add(row);
+        if (res['shortened'] == true) shortened++;
       } else {
-        failed++;
-        streak++;
-        // 3 رفض ورا بعض معناها إن الشريحة مش بتقبل زيادة، فبنوقف.
-        if (streak >= 3) {
-          stop = 'refused';
+        final message = '${res['message'] ?? ''}'.trim();
+        final reason = message.isEmpty
+            ? simReason(code)
+            : '${simReason(code)} ($message)';
+        reasons[reason] = (reasons[reason] ?? 0) + 1;
+        unawaited(logError(
+            'SIM copy $label: $code $message · ${row.number}', null));
+        if (code == 'full') {
+          stop = 'full';
           break;
+        }
+        failed++;
+        if (code == 'rejected' || code == 'error') {
+          streak++;
+          // 3 رفض ورا بعض معناها إن الشريحة مش بتقبل زيادة، فبنوقف.
+          if (streak >= 3) {
+            stop = 'refused';
+            break;
+          }
+        } else {
+          streak = 0;
         }
       }
       if (!mounted) return;
       setState(() => _moveDone = done + failed);
     }
+    var removed = 0;
+    var removeFailed = 0;
+    if (move && copied.isNotEmpty) {
+      final byContact = <String, List<CRow>>{};
+      for (final row in copied) {
+        byContact.putIfAbsent(row.contactId, () => []).add(row);
+      }
+      for (final entry in byContact.entries) {
+        final id = entry.key;
+        try {
+          if (isSimRowId(id)) {
+            for (final row in entry.value) {
+              final res = await simDeleteRecord(simRowSub(id), simRowRecord(id),
+                  _unnamed(row) ? '' : row.name, row.number);
+              if (res['ok'] == true) {
+                removed++;
+              } else {
+                removeFailed++;
+              }
+            }
+            continue;
+          }
+          final all = _all.where((r) => r.contactId == id).length;
+          if (entry.value.length >= all) {
+            await FlutterContacts.delete(id);
+            removed += entry.value.length;
+          } else {
+            for (final row in entry.value) {
+              final res = _asMap(await kContactsChannel.invokeMethod(
+                  'deletePhone', {'contactId': id, 'number': row.number}));
+              if (res['ok'] == true) {
+                removed++;
+              } else {
+                removeFailed++;
+              }
+            }
+          }
+        } catch (e, s) {
+          removeFailed += entry.value.length;
+          unawaited(logError('SIM move delete: $e', s));
+        }
+      }
+    }
+    _simDirty = true;
     if (!mounted) return;
     final rest = rows.length - done - failed;
+    final verb = move ? 'اتنقل' : 'اتنسخ';
     setState(() {
       _busy = false;
       _moving = false;
       _progressLabel = 'بينقل';
+      if (move) _selected.clear();
       if (stop == 'full') {
-        _status = 'الشريحة مليانة: اتنسخ $done رقم، وفاضل $rest مكانهم مش موجود'
+        _status = 'الشريحة مليانة: $verb $done رقم، وفاضل $rest مكانهم مش موجود'
             '${failed > 0 ? ' · فشل $failed' : ''}';
       } else if (stop == 'refused') {
-        _status = 'الشريحة وقفت بعد $done رقم وفاضل $rest — غالبًا مفيش مساحة';
+        _status = 'الشريحة وقفت بعد $done رقم وفاضل $rest';
       } else {
-        _status = 'اتنسخ $done رقم على SIM $slot'
-            '${failed > 0 ? ' · فشل $failed (رقم مش مقبول على الشريحة)' : ''}';
+        _status = '$verb $done رقم على $label'
+            '${failed > 0 ? ' · فشل $failed' : ''}';
       }
     });
+    final ok = failed == 0 && stop.isEmpty && removeFailed == 0;
+    await _resultDialog(ok ? 'تم' : 'حصلت مشكلة', [
+      '$verb $done رقم على $label',
+      if (shortened > 0) 'اتقص اسم $shortened عشان مساحة الشريحة',
+      if (failed > 0) 'فشل $failed',
+      if (stop == 'full') 'الشريحة مليانة فوقفنا، وفاضل $rest متنسخوش',
+      if (stop == 'refused') 'الشريحة رفضت 3 مرات ورا بعض فوقفنا، وفاضل $rest',
+      for (final entry in reasons.entries.take(4))
+        'السبب: ${entry.key}${entry.value > 1 ? ' ×${entry.value}' : ''}',
+      if (move && removed > 0) 'اتمسح $removed من مكانه القديم',
+      if (move && removeFailed > 0)
+        '$removeFailed رقم اتنسخ بس متمسحش من مكانه القديم',
+      if (backup != null) 'النسخة: $backup',
+    ]);
+    await _load(showSpinner: false);
   }
 
-  Future<void> _moveSelected() async {
+  /// نسخ أو نقل المحدد لحساب (Google / الجهاز / Exchange) أو لشريحة.
+  /// النقل بيمسح النسخة القديمة بس من حسابها، ومبيلمسش نسخ التطبيقات.
+  Future<void> _transfer({required bool move}) async {
     final rows = _selectedRows;
     if (rows.isEmpty) {
       setState(() => _status = 'علّم على الأسماء الأول.');
       return;
     }
+    if (_busy || _moving) return;
     setState(() => _status = 'بيجيب الحسابات...');
-    List<Account> accounts = [];
+    List<Target> targets = [];
     try {
-      accounts = await FlutterContacts.accounts.getAll();
-    } catch (_) {}
+      targets = await loadTargets(sims: true);
+    } catch (e, s) {
+      unawaited(logError('targets: $e', s));
+    }
     if (!mounted) return;
-    final options = accounts
-        .where((a) => !a.type.toLowerCase().contains('sim'))
-        .where((a) => !rows.every(
-            (r) => r.accountLabel == accountLabelOf(a.type, a.name)))
+    final hasNumbers = rows.any((r) => r.number.trim().isNotEmpty);
+    final options = targets
+        .where((t) => !rows.every((r) => r.accountLabel == t.label ||
+            (t.sim && r.contactId.startsWith('sim:${t.subId}:'))))
+        .where((t) => !t.sim || hasNumbers)
         .toList();
     setState(() => _status = '');
     if (options.isEmpty) {
       setState(() => _status = 'مفيش حساب تاني ينفع النقل عليه.');
       return;
     }
+    final verb = move ? 'نقل' : 'نسخ';
     final contacts = rows.map((r) => r.contactId).toSet().toList();
-    final picked = await showDialog<Account>(
+    final picked = await showDialog<Target>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: Text('نقل ${rows.length} رقم'),
+        title: Text('$verb ${rows.length} رقم'),
         children: [
-          for (final account in options)
+          for (final target in options)
             SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, account),
-              child: Text(
-                  'نقل إلى ${accountLabelOf(account.type, account.name)}'),
+              onPressed: () => Navigator.pop(context, target),
+              child: Text('$verb إلى ${target.label}'),
             ),
         ],
       ),
     );
     if (picked == null || !mounted) return;
-    final target = accountLabelOf(picked.type, picked.name);
+    if (picked.sim) {
+      final withNumbers =
+          rows.where((r) => r.number.trim().isNotEmpty).toList();
+      await _runSimCopy(withNumbers, picked.subId, picked.label, move: move);
+      return;
+    }
+    final target = picked.label;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('تأكيد النقل'),
-        content: Text(
-            'هيتنقل ${rows.length} رقم من ${contacts.length} جهة اتصال إلى «$target».\n'
-            'هتتعمل نسخة vCard قبل النقل، والاسم والصورة والأرقام هيفضلوا زي ما هما.'),
+        title: Text(move ? 'تأكيد النقل' : 'تأكيد النسخ'),
+        content: Text(move
+            ? 'هيتنقل ${rows.length} رقم من ${contacts.length} جهة اتصال إلى «$target».\n'
+                'هتتعمل نسخة vCard قبل النقل، والاسم والصورة والأرقام هيفضلوا زي ما هما.'
+            : 'هيتنسخ ${rows.length} رقم من ${contacts.length} جهة اتصال على «$target».\n'
+                'الأصل هيفضل مكانه، والاسم والصورة والأرقام هيتنسخوا زي ما هما.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -1915,7 +2830,7 @@ class _HomePageState extends State<HomePage> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('انقل'),
+            child: Text(move ? 'انقل' : 'انسخ'),
           ),
         ],
       ),
@@ -1927,58 +2842,93 @@ class _HomePageState extends State<HomePage> {
       _moving = true;
       _moveDone = 0;
       _moveTotal = contacts.length;
-      _progressLabel = 'بينقل';
-      _status = 'بيعمل نسخة وبينقل...';
+      _progressLabel = move ? 'بينقل' : 'بينسخ';
+      _status = move ? 'بيعمل نسخة وبينقل...' : 'بينسخ...';
     });
-    final backup = await _saveBackup(rows);
-    if (backup == null) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _moving = false;
-        _status = 'مفيش حاجة اتنقلت: مش قادر أعمل النسخة الاحتياطية.';
-      });
-      return;
+    String? backup;
+    if (move) {
+      backup = await _saveBackup(rows);
+      if (backup == null) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _moving = false;
+          _status = 'مفيش حاجة اتنقلت: مش قادر أعمل النسخة الاحتياطية.';
+        });
+        return;
+      }
     }
     var done = 0;
     var failed = 0;
+    var appOnly = 0;
+    var touchedSim = false;
+    final reasons = <String, int>{};
     for (final id in contacts) {
-      final row = rows.firstWhere((r) => r.contactId == id);
       try {
-        final contact = await _fetchFull(id);
-        if (contact == null) throw 'الجهة مش موجودة';
-        final phones = contact.phones.isNotEmpty
-            ? contact.phones
-            : (row.number.isEmpty
-                ? <Phone>[]
-                : [Phone(number: row.number)]);
-        await FlutterContacts.create(
-          Contact(
-            name: contact.name ?? Name(first: _title(row)),
-            phones: phones,
-            photo: contact.photo,
-          ),
-          account: picked,
-        );
-        await FlutterContacts.delete(id);
-        done++;
-      } catch (_) {
+        if (isSimRowId(id)) {
+          touchedSim = true;
+          final simRows = rows.where((r) => r.contactId == id).toList();
+          final first = simRows.first;
+          await createInTarget(
+            Contact(
+              name: _unnamed(first) ? null : Name(first: first.name),
+              phones: [
+                for (final r in simRows)
+                  if (r.number.isNotEmpty) Phone(number: r.number),
+              ],
+            ),
+            picked,
+          );
+          if (move) {
+            final res = await simDeleteRecord(simRowSub(id), simRowRecord(id),
+                _unnamed(first) ? '' : first.name, first.number);
+            if (res['ok'] != true) {
+              throw 'اتنسخ بس متمسحش من الشريحة: ${res['message']}';
+            }
+          }
+          done++;
+        } else {
+          final res = await copyContactTo(id, picked.type, picked.name, move);
+          if (res['ok'] == true) {
+            done++;
+            if (move && res['appOnly'] == true) appOnly++;
+          } else {
+            throw '${simReason('${res['code']}')}: ${res['message']}';
+          }
+        }
+      } catch (e, s) {
         failed++;
+        reasons['$e'] = (reasons['$e'] ?? 0) + 1;
+        unawaited(logError('$verb to $target: $e', s));
       }
       if (!mounted) return;
       setState(() {
         _moveDone = done + failed;
-        _status = 'بينقل $_moveDone من ${contacts.length}';
+        _status = '${move ? 'بينقل' : 'بينسخ'} $_moveDone من ${contacts.length}';
       });
     }
+    if (touchedSim) _simDirty = true;
     if (!mounted) return;
+    final past = move ? 'اتنقل' : 'اتنسخ';
     setState(() {
       _busy = false;
       _moving = false;
+      _progressLabel = 'بينقل';
       _selected.clear();
-      _status = 'اتنقل $done جهة اتصال على «$target»'
-          '${failed > 0 ? ' · فشل $failed' : ''} · النسخة: $backup';
+      _status = '$past $done جهة اتصال على «$target»'
+          '${failed > 0 ? ' · فشل $failed' : ''}'
+          '${backup != null ? ' · النسخة: $backup' : ''}';
     });
+    if (failed > 0 || appOnly > 0) {
+      await _resultDialog(failed > 0 ? 'حصلت مشكلة' : 'تم', [
+        '$past $done جهة اتصال على «$target»',
+        if (failed > 0) 'فشل $failed',
+        for (final entry in reasons.entries.take(4))
+          'السبب: ${entry.key}${entry.value > 1 ? ' ×${entry.value}' : ''}',
+        if (appOnly > 0)
+          '$appOnly جهة كانت في تطبيق بس (زي واتساب): اتنسخت، ومتمسحتش من التطبيق',
+      ]);
+    }
     await _load(showSpinner: false);
   }
 
@@ -2468,7 +3418,14 @@ class _HomePageState extends State<HomePage> {
             onPressed: () async {
               await Navigator.push(
                 context,
-                MaterialPageRoute(builder: (_) => const AddPage()),
+                MaterialPageRoute(
+                  builder: (_) => AddPage(
+                    existing: _all
+                        .map((r) => duplicateKey(r.number))
+                        .whereType<String>()
+                        .toSet(),
+                  ),
+                ),
               );
               await _load(showSpinner: false);
             },
@@ -2609,6 +3566,7 @@ class _HomePageState extends State<HomePage> {
           Expanded(
             child: RefreshIndicator(
               onRefresh: () async {
+                _simDirty = true;
                 await _load(showSpinner: false);
                 await _checkUpdate();
               },
@@ -2680,14 +3638,31 @@ class _HomePageState extends State<HomePage> {
                   Row(
                     children: [
                       Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _busy || _moving ? null : _moveSelected,
-                          icon: const Icon(Icons.drive_file_move_outline,
-                              size: 18),
-                          label: const Text('نقل لحساب'),
+                        child: OutlinedButton(
+                          onPressed: _busy || _moving
+                              ? null
+                              : () => _transfer(move: false),
+                          style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 6)),
+                          child: const Text('نسخ لحساب',
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _busy || _moving
+                              ? null
+                              : () => _transfer(move: true),
+                          style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 6)),
+                          icon: const Icon(Icons.drive_file_move_outline,
+                              size: 18),
+                          label: const Text('نقل لحساب',
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
                       Expanded(
                         child: FilledButton.tonal(
                           onPressed: _busy || _moving ? null : _confirmDelete,
@@ -2706,7 +3681,7 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
             ),
-          if (_lastDeleted.isNotEmpty)
+          if (_undoPlan.isNotEmpty)
             Container(
               color: dark ? const Color(0xFF3F2D12) : const Color(0xFFFFF7ED),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
@@ -2714,7 +3689,7 @@ class _HomePageState extends State<HomePage> {
                 children: [
                   Expanded(
                     child: Text(
-                      'اتحذف ${_lastDeleted.length}',
+                      'اتحذف $_undoCount',
                       style: TextStyle(
                         fontSize: 13,
                         color: dark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
@@ -3024,7 +3999,7 @@ class ContactEdit {
   final List<String> numbers;
   final Uint8List? photoBytes;
   final bool removePhoto;
-  final Account? moveTo;
+  final Target? moveTo;
 
   const ContactEdit({
     required this.name,
@@ -3062,8 +4037,8 @@ class EditContactPage extends StatefulWidget {
 class _EditContactPageState extends State<EditContactPage> {
   final TextEditingController _name = TextEditingController();
   final List<TextEditingController> _numbers = [];
-  List<Account> _accounts = const [];
-  Account? _target;
+  List<Target> _accounts = const [];
+  Target? _target;
   Uint8List? _photo;
   Uint8List? _newPhoto;
   bool _removePhoto = false;
@@ -3123,15 +4098,10 @@ class _EditContactPageState extends State<EditContactPage> {
 
   Future<void> _loadAccounts() async {
     try {
-      final list = (await FlutterContacts.accounts.getAll())
-          .where((a) => !a.type.toLowerCase().contains('sim'))
-          .toList()
-        ..sort((a, b) => accountLabelOf(a.type, a.name)
-            .compareTo(accountLabelOf(b.type, b.name)));
-      Account? current;
+      final list = await loadTargets();
+      Target? current;
       for (final account in list) {
-        if (accountLabelOf(account.type, account.name) ==
-            widget.row.accountLabel) {
+        if (account.label == widget.row.accountLabel) {
           current = account;
           break;
         }
@@ -3224,7 +4194,7 @@ class _EditContactPageState extends State<EditContactPage> {
       setState(() => _status = 'مفيش حساب تاني ينفع النقل عليه.');
       return;
     }
-    final picked = await showDialog<Account>(
+    final picked = await showDialog<Target>(
       context: context,
       builder: (context) => SimpleDialog(
         title: const Text('مكان التخزين'),
@@ -3235,11 +4205,10 @@ class _EditContactPageState extends State<EditContactPage> {
               child: Row(
                 children: [
                   Icon(
-                    accountLabelOf(account.type, account.name) ==
+                    account.label ==
                             (_target == null
                                 ? widget.row.accountLabel
-                                : accountLabelOf(
-                                    _target!.type, _target!.name))
+                                : _target!.label)
                         ? Icons.check_circle
                         : Icons.radio_button_unchecked,
                     size: 18,
@@ -3247,7 +4216,7 @@ class _EditContactPageState extends State<EditContactPage> {
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(accountLabelOf(account.type, account.name)),
+                    child: Text(account.label),
                   ),
                 ],
               ),
@@ -3487,7 +4456,7 @@ class _EditContactPageState extends State<EditContactPage> {
                           child: Text(
                             _target == null
                                 ? widget.row.accountLabel
-                                : accountLabelOf(_target!.type, _target!.name),
+                                : _target!.label,
                             style: const TextStyle(fontSize: 13.5),
                           ),
                         ),
@@ -3943,7 +4912,8 @@ class _DedupePageState extends State<DedupePage> {
 // ---------------------------------------------------------------- إضافة
 
 class AddPage extends StatefulWidget {
-  const AddPage({super.key});
+  final Set<String> existing;
+  const AddPage({super.key, this.existing = const {}});
 
   @override
   State<AddPage> createState() => _AddPageState();
@@ -3953,8 +4923,8 @@ class _AddPageState extends State<AddPage> {
   final TextEditingController _input = TextEditingController();
   final TextEditingController _nameCtrl = TextEditingController();
   final List<TextEditingController> _phones = [TextEditingController()];
-  List<Account> _accounts = [];
-  Account? _account;
+  List<Target> _accounts = [];
+  Target? _account;
   bool _bulk = false;
   bool _twoLineMode = false;
   bool _busy = false;
@@ -3981,16 +4951,13 @@ class _AddPageState extends State<AddPage> {
   Future<void> _loadAccounts() async {
     setState(() => _status = 'بيجيب الحسابات...');
     try {
-      final list = await FlutterContacts.accounts.getAll();
-      final writable = list
-          .where((a) => !a.type.toLowerCase().contains('sim'))
-          .toList()
-        ..sort((a, b) => accountLabelOf(a.type, a.name)
-            .compareTo(accountLabelOf(b.type, b.name)));
+      final writable = await loadTargets();
+      // الافتراضي: الحساب الافتراضي للجهاز أو Google، مش أول حساب في القايمة.
+      final def = await defaultTarget(writable);
       if (!mounted) return;
       setState(() {
         _accounts = writable;
-        _account = writable.isEmpty ? null : writable.first;
+        _account = def;
         _status = writable.isEmpty ? 'مفيش حساب ينفع نضيف عليه.' : '';
       });
     } catch (e) {
@@ -4031,18 +4998,18 @@ class _AddPageState extends State<AddPage> {
       _status = 'بيحفظ...';
     });
     try {
-      await FlutterContacts.create(
+      await createInTarget(
         Contact(
           name: Name(first: title),
           phones: [for (final number in numbers) Phone(number: number)],
         ),
-        account: _account,
+        _account!,
       );
       if (!mounted) return;
       final extras = <TextEditingController>[];
       setState(() {
         _busy = false;
-        _status = 'اتحفظ $title على ${accountLabelOf(_account!.type, _account!.name)}';
+        _status = 'اتحفظ $title على ${_account!.label}';
         _nameCtrl.clear();
         for (final controller in _phones) {
           controller.clear();
@@ -4067,7 +5034,7 @@ class _AddPageState extends State<AddPage> {
 
   bool _isNumberLine(String line) {
     var digits = 0;
-    for (final rune in line.runes) {
+    for (final rune in normalizeDigits(line).runes) {
       final ch = String.fromCharCode(rune);
       if (RegExp(r'[0-9]').hasMatch(ch)) {
         digits++;
@@ -4080,9 +5047,13 @@ class _AddPageState extends State<AddPage> {
     return digits >= 3;
   }
 
+  int _ignored = 0;
+
+  /// كل سطر: الاسم والرقم، أو الرقم الأول وبعده الاسم. الأرقام العربي (٠١٢) مقبولة.
   List<Map<String, String>> _parse(String text) {
-    final lines = text.split('\n');
+    final lines = normalizeDigits(text).split('\n');
     final out = <Map<String, String>>[];
+    _ignored = 0;
     if (_twoLineMode) {
       String? pending;
       for (final raw in lines) {
@@ -4092,24 +5063,41 @@ class _AddPageState extends State<AddPage> {
           out.add({'name': pending ?? line, 'number': line});
           pending = null;
         } else {
-          if (pending != null) out.add({'name': pending, 'number': ''});
+          if (pending != null) _ignored++;
           pending = line;
         }
       }
-      if (pending != null) out.add({'name': pending, 'number': ''});
-      out.removeWhere((item) => item['number']!.isEmpty);
+      if (pending != null) _ignored++;
       return out;
     }
-    final pattern = RegExp(r'([+]?[0-9][0-9\s\-()]{2,})\s*$');
+    final atEnd = RegExp(r'([+]?[0-9][0-9\s\-()]{2,})\s*$');
+    final atStart = RegExp(r'^\s*([+]?[0-9][0-9\-()]*(?:\s[0-9\-()]+)*)');
     for (final raw in lines) {
       final line = raw.trim();
       if (line.isEmpty) continue;
-      final match = pattern.firstMatch(line);
-      if (match == null) continue;
-      final number = match.group(1)!.trim();
-      if (number.replaceAll(RegExp(r'[^0-9]'), '').length < 3) continue;
-      var name = line.substring(0, match.start).trim();
-      name = name.replaceAll(RegExp(r'[,;:\-،()\s]+$'), '');
+      String? number;
+      var name = '';
+      final end = atEnd.firstMatch(line);
+      if (end != null &&
+          end.group(1)!.replaceAll(RegExp(r'[^0-9]'), '').length >= 3) {
+        number = end.group(1)!.trim();
+        name = line.substring(0, end.start).trim();
+      } else {
+        final start = atStart.firstMatch(line);
+        if (start != null &&
+            start.group(1)!.replaceAll(RegExp(r'[^0-9]'), '').length >= 3) {
+          number = start.group(1)!.trim();
+          name = line.substring(start.end).trim();
+        }
+      }
+      if (number == null) {
+        _ignored++;
+        continue;
+      }
+      number = number.replaceAll(RegExp(r'[\s\-(]+$'), '');
+      name = name
+          .replaceAll(RegExp(r'^[,;:\-،()\s]+'), '')
+          .replaceAll(RegExp(r'[,;:\-،()\s]+$'), '');
       if (name.isEmpty) name = number;
       out.add({'name': name, 'number': number});
     }
@@ -4122,13 +5110,56 @@ class _AddPageState extends State<AddPage> {
       setState(() => _status = 'مفيش حساب ينفع نضيف عليه.');
       return;
     }
-    final items = _parse(_input.text);
+    var items = _parse(_input.text);
     if (items.isEmpty) {
       setState(() => _status = _twoLineMode
           ? 'مفيش سطور مفهومة. اكتب الاسم في سطر والرقم في السطر اللي بعده.'
           : 'مفيش سطور مفهومة. اكتب كل سطر: الاسم, الرقم');
       return;
     }
+    // المكرر: موجود عندك أصلاً، أو مكتوب مرتين في القايمة.
+    final seen = <String>{};
+    final fresh = <Map<String, String>>[];
+    var dup = 0;
+    for (final item in items) {
+      final key = duplicateKey(item['number']!);
+      if (key != null && (widget.existing.contains(key) || seen.contains(key))) {
+        dup++;
+        continue;
+      }
+      if (key != null) seen.add(key);
+      fresh.add(item);
+    }
+    if (dup > 0) {
+      final choice = await showDialog<int>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('أرقام مكررة'),
+          content: Text('في $dup رقم موجود عندك أصلاً أو مكتوب مرتين.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, 0),
+              child: const Text('إلغاء'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, 2),
+              child: const Text('ضيف الكل'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, 1),
+              child: Text('ضيف الجديد بس (${fresh.length})'),
+            ),
+          ],
+        ),
+      );
+      if (choice == null || choice == 0 || !mounted) return;
+      if (choice == 1) items = fresh;
+      if (items.isEmpty) {
+        setState(() => _status = 'كل الأرقام موجودة عندك بالفعل.');
+        return;
+      }
+    }
+    final ignored = _ignored;
     setState(() {
       _busy = true;
       _total = items.length;
@@ -4138,16 +5169,17 @@ class _AddPageState extends State<AddPage> {
     var failed = 0;
     for (final item in items) {
       try {
-        await FlutterContacts.create(
+        await createInTarget(
           Contact(
             name: Name(first: item['name']!),
             phones: [Phone(number: item['number']!)],
           ),
-          account: _account,
+          _account!,
         );
         _done++;
-      } catch (_) {
+      } catch (e, s) {
         failed++;
+        unawaited(logError('bulk add: $e', s));
       }
       if (mounted) {
         setState(() => _status = 'بيضيف $_done من ${items.length}');
@@ -4156,8 +5188,9 @@ class _AddPageState extends State<AddPage> {
     if (!mounted) return;
     setState(() {
       _busy = false;
-      _status = 'تم إضافة $_done على ${accountLabelOf(_account!.type, _account!.name)}'
-          '${failed > 0 ? ' · فشل $failed' : ''}';
+      _status = 'تم إضافة $_done على ${_account!.label}'
+          '${failed > 0 ? ' · فشل $failed' : ''}'
+          '${ignored > 0 ? ' · $ignored سطر مش مفهوم اتساب' : ''}';
       if (_done > 0) _input.clear();
     });
   }
@@ -4213,7 +5246,8 @@ class _AddPageState extends State<AddPage> {
           const Text('الحساب اللي هيتضاف عليه',
               style: TextStyle(fontSize: 13, color: kMuted)),
           const SizedBox(height: 6),
-          DropdownButtonFormField<Account>(
+          DropdownButtonFormField<Target>(
+            key: ValueKey(_account?.key),
             initialValue: _account,
             decoration: InputDecoration(
               filled: true,
@@ -4228,7 +5262,7 @@ class _AddPageState extends State<AddPage> {
               for (final account in _accounts)
                 DropdownMenuItem(
                   value: account,
-                  child: Text(accountLabelOf(account.type, account.name)),
+                  child: Text(account.label),
                 ),
             ],
             onChanged: (value) => setState(() => _account = value),
@@ -4305,8 +5339,8 @@ class _AddPageState extends State<AddPage> {
               minLines: 6,
               decoration: InputDecoration(
                 hintText: _twoLineMode
-                    ? 'محمد احمد\n01022263850\nسارة علي\n01234567890'
-                    : 'محمد احمد, 01022263850',
+                    ? 'محمد احمد\n01000000000\nسارة علي\n01200000000'
+                    : 'محمد احمد, 01000000000',
                 filled: true,
                 fillColor: dark ? kDarkField : kField,
                 border: OutlineInputBorder(
