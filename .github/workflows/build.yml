@@ -95,30 +95,182 @@ jobs:
           cat > "$K" <<'KOTLIN'
           package com.a2r.names
 
+          import android.app.Activity
+          import android.content.ContentValues
           import android.content.Context
+          import android.content.Intent
           import android.os.Build
+          import android.provider.SimPhonebookContract
           import android.telephony.SubscriptionInfo
           import android.telephony.SubscriptionManager
           import android.telephony.TelephonyManager
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodCall
           import io.flutter.plugin.common.MethodChannel
 
           class MainActivity : FlutterActivity() {
+              private var pendingResult: MethodChannel.Result? = null
+              private var pendingText: String = ""
+
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
                   MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/sim_info")
                       .setMethodCallHandler { call, result ->
-                          if (call.method == "list") {
-                              try {
-                                  result.success(simList())
-                              } catch (e: Throwable) {
-                                  result.error("sim_error", e.message, null)
+                          when (call.method) {
+                              "list" -> {
+                                  try {
+                                      result.success(simList())
+                                  } catch (e: Throwable) {
+                                      result.error("sim_error", e.message, null)
+                                  }
                               }
-                          } else {
-                              result.notImplemented()
+                              "simAdn" -> {
+                                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                                      result.success(mapOf("supported" to false, "files" to emptyList<Map<String, Any?>>()))
+                                  } else {
+                                      try {
+                                          result.success(mapOf("supported" to true, "files" to simAdnFiles()))
+                                      } catch (e: Throwable) {
+                                          result.error("sim_error", e.message, null)
+                                      }
+                                  }
+                              }
+                              "simCopy" -> {
+                                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                                      result.error("unsupported", "needs Android 12 or newer", null)
+                                  } else {
+                                      val subId = call.argument<Int>("subscriptionId") ?: -1
+                                      val name = call.argument<String>("name") ?: ""
+                                      val number = call.argument<String>("number") ?: ""
+                                      try {
+                                          val uri = SimPhonebookContract.SimRecords.getContentUri(
+                                              subId,
+                                              SimPhonebookContract.ElementaryFiles.EF_ADN,
+                                          )
+                                          val values = ContentValues().apply {
+                                              if (name.isNotEmpty()) {
+                                                  put(SimPhonebookContract.SimRecords.NAME, name)
+                                              }
+                                              put(SimPhonebookContract.SimRecords.PHONE_NUMBER, number)
+                                          }
+                                          val inserted = contentResolver.insert(uri, values)
+                                          if (inserted == null) {
+                                              result.error("copy_failed", "the SIM did not accept the record", null)
+                                          } else {
+                                              result.success(true)
+                                          }
+                                      } catch (e: Throwable) {
+                                          result.error("copy_error", e.message, null)
+                                      }
+                                  }
+                              }
+                              else -> result.notImplemented()
                           }
                       }
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/files")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "pickVcf" -> openPicker(result)
+                              "saveVcf" -> openSaver(call, result)
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+
+              private fun openPicker(result: MethodChannel.Result) {
+                  if (pendingResult != null) {
+                      result.error("busy", "another file operation is running", null)
+                      return
+                  }
+                  pendingResult = result
+                  try {
+                      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                          addCategory(Intent.CATEGORY_OPENABLE)
+                          type = "*/*"
+                      }
+                      startActivityForResult(intent, 4711)
+                  } catch (e: Throwable) {
+                      pendingResult = null
+                      result.error("pick_error", e.message, null)
+                  }
+              }
+
+              private fun openSaver(call: MethodCall, result: MethodChannel.Result) {
+                  if (pendingResult != null) {
+                      result.error("busy", "another file operation is running", null)
+                      return
+                  }
+                  pendingResult = result
+                  pendingText = call.argument<String>("text") ?: ""
+                  val name = call.argument<String>("name") ?: "A2R-Contacts.vcf"
+                  try {
+                      val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                          addCategory(Intent.CATEGORY_OPENABLE)
+                          type = "text/x-vcard"
+                          putExtra(Intent.EXTRA_TITLE, name)
+                      }
+                      startActivityForResult(intent, 4712)
+                  } catch (e: Throwable) {
+                      pendingResult = null
+                      result.error("save_error", e.message, null)
+                  }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != 4711 && requestCode != 4712) return
+                  val result = pendingResult ?: return
+                  pendingResult = null
+                  val uri = data?.data
+                  if (resultCode != Activity.RESULT_OK || uri == null) {
+                      result.success(null)
+                      return
+                  }
+                  try {
+                      if (requestCode == 4711) {
+                          val text = contentResolver.openInputStream(uri)
+                              ?.bufferedReader()
+                              ?.use { it.readText() }
+                          result.success(text)
+                      } else {
+                          contentResolver.openOutputStream(uri)
+                              ?.bufferedWriter()
+                              ?.use { it.write(pendingText) }
+                          pendingText = ""
+                          result.success(uri.toString())
+                      }
+                  } catch (e: Throwable) {
+                      result.error("io_error", e.message, null)
+                  }
+              }
+
+              private fun simAdnFiles(): List<Map<String, Any?>> {
+                  val out = ArrayList<Map<String, Any?>>()
+                  contentResolver.query(
+                      SimPhonebookContract.ElementaryFiles.CONTENT_URI,
+                      null,
+                      null,
+                      null,
+                      null,
+                  )?.use { cursor ->
+                      val subIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.SUBSCRIPTION_ID)
+                      val slotIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.SLOT_INDEX)
+                      val efIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.EF_TYPE)
+                      val maxIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.MAX_RECORDS)
+                      val usedIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.RECORD_COUNT)
+                      while (cursor.moveToNext()) {
+                          val ef = if (efIndex >= 0) cursor.getInt(efIndex) else -1
+                          if (ef != SimPhonebookContract.ElementaryFiles.EF_ADN) continue
+                          val item = HashMap<String, Any?>()
+                          item["subscriptionId"] = if (subIndex >= 0) cursor.getInt(subIndex) else -1
+                          item["slot"] = if (slotIndex >= 0) cursor.getInt(slotIndex) else -1
+                          item["max"] = if (maxIndex >= 0) cursor.getInt(maxIndex) else 0
+                          item["used"] = if (usedIndex >= 0) cursor.getInt(usedIndex) else 0
+                          out.add(item)
+                      }
+                  }
+                  return out
               }
 
               private fun simList(): List<Map<String, Any?>> {
