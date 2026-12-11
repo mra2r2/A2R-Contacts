@@ -477,6 +477,9 @@ class _HomePageState extends State<HomePage> {
   bool _busy = false;
   List<SimInfo> _sims = const [];
   bool _simNeedsPermission = false;
+  bool _moving = false;
+  int _moveDone = 0;
+  int _moveTotal = 0;
 
   bool get _dark => themeNotifier.value == ThemeMode.dark;
 
@@ -1151,6 +1154,125 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       setState(() => _status = 'مش عارف يعدل الاسم: $e');
     }
+  }
+
+  Future<void> _moveSelected() async {
+    final rows = _selectedRows;
+    if (rows.isEmpty) {
+      setState(() => _status = 'علّم على الأسماء الأول.');
+      return;
+    }
+    setState(() => _status = 'بيجيب الحسابات...');
+    List<Account> accounts = [];
+    try {
+      accounts = await FlutterContacts.accounts.getAll();
+    } catch (_) {}
+    if (!mounted) return;
+    final options = accounts
+        .where((a) => !a.type.toLowerCase().contains('sim'))
+        .where((a) => !rows.every(
+            (r) => r.accountLabel == accountLabelOf(a.type, a.name)))
+        .toList();
+    setState(() => _status = '');
+    if (options.isEmpty) {
+      setState(() => _status = 'مفيش حساب تاني ينفع النقل عليه.');
+      return;
+    }
+    final contacts = rows.map((r) => r.contactId).toSet().toList();
+    final picked = await showDialog<Account>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text('نقل ${rows.length} رقم'),
+        children: [
+          for (final account in options)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, account),
+              child: Text(
+                  'نقل إلى ${accountLabelOf(account.type, account.name)}'),
+            ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    final target = accountLabelOf(picked.type, picked.name);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('تأكيد النقل'),
+        content: Text(
+            'هيتنقل ${rows.length} رقم من ${contacts.length} جهة اتصال إلى «$target».\n'
+            'هتتعمل نسخة vCard قبل النقل، والاسم والصورة والأرقام هيفضلوا زي ما هما.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('انقل'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    setState(() {
+      _busy = true;
+      _moving = true;
+      _moveDone = 0;
+      _moveTotal = contacts.length;
+      _status = 'بيعمل نسخة وبينقل...';
+    });
+    final backup = await _saveBackup(rows);
+    if (backup == null) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _moving = false;
+        _status = 'مفيش حاجة اتنقلت: مش قادر أعمل النسخة الاحتياطية.';
+      });
+      return;
+    }
+    var done = 0;
+    var failed = 0;
+    for (final id in contacts) {
+      final row = rows.firstWhere((r) => r.contactId == id);
+      try {
+        final contact = await _fetchFull(id);
+        if (contact == null) throw 'الجهة مش موجودة';
+        final phones = contact.phones.isNotEmpty
+            ? contact.phones
+            : (row.number.isEmpty
+                ? <Phone>[]
+                : [Phone(number: row.number)]);
+        await FlutterContacts.create(
+          Contact(
+            name: contact.name ?? Name(first: _title(row)),
+            phones: phones,
+            photo: contact.photo,
+          ),
+          account: picked,
+        );
+        await FlutterContacts.delete(id);
+        done++;
+      } catch (_) {
+        failed++;
+      }
+      if (!mounted) return;
+      setState(() {
+        _moveDone = done + failed;
+        _status = 'بينقل $_moveDone من ${contacts.length}';
+      });
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _moving = false;
+      _selected.clear();
+      _status = 'اتنقل $done جهة اتصال على «$target»'
+          '${failed > 0 ? ' · فشل $failed' : ''} · النسخة: $backup';
+    });
+    await _load(showSpinner: false);
   }
 
   Future<void> _photo(CRow row) async {
@@ -1883,7 +2005,7 @@ class _HomePageState extends State<HomePage> {
           ),
           if (_selected.isNotEmpty)
             Container(
-              padding: const EdgeInsets.fromLTRB(14, 8, 10, 8),
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
               decoration: BoxDecoration(
                 color: dark ? kDarkSurface : const Color(0xFFF8FAFC),
                 border: Border(
@@ -1894,33 +2016,66 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ),
-              child: Row(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(
-                    child: Text(
-                      '${_selected.length} محدد',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: dark ? Colors.white : const Color(0xFF111827),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _moving
+                              ? 'بينقل $_moveDone من $_moveTotal'
+                              : '${_selected.length} محدد',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color:
+                                dark ? Colors.white : const Color(0xFF111827),
+                          ),
+                        ),
                       ),
-                    ),
+                      if (!_moving)
+                        TextButton(
+                          onPressed: () => setState(() => _selected.clear()),
+                          child: const Text('إلغاء'),
+                        ),
+                    ],
                   ),
-                  TextButton(
-                    onPressed: () => setState(() => _selected.clear()),
-                    child: const Text('إلغاء'),
-                  ),
-                  const SizedBox(width: 4),
-                  FilledButton.tonal(
-                    onPressed: _busy ? null : _confirmDelete,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: dark
-                          ? const Color(0xFF4C1D1D)
-                          : const Color(0xFFFEE2E2),
-                      foregroundColor:
-                          dark ? const Color(0xFFFCA5A5) : kRed,
+                  if (_moving) ...[
+                    const SizedBox(height: 6),
+                    LinearProgressIndicator(
+                      value: _moveTotal == 0 ? null : _moveDone / _moveTotal,
+                      minHeight: 3,
                     ),
-                    child: Text('حذف (${_selected.length})'),
+                    const SizedBox(height: 4),
+                  ],
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _busy || _moving ? null : _moveSelected,
+                          icon: const Icon(Icons.drive_file_move_outline,
+                              size: 18),
+                          label: const Text('نقل لحساب'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: FilledButton.tonal(
+                          onPressed: _busy || _moving ? null : _confirmDelete,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: dark
+                                ? const Color(0xFF4C1D1D)
+                                : const Color(0xFFFEE2E2),
+                            foregroundColor:
+                                dark ? const Color(0xFFFCA5A5) : kRed,
+                          ),
+                          child: Text('حذف (${_selected.length})'),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
