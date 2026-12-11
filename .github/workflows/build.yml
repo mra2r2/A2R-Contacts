@@ -68,10 +68,8 @@ jobs:
           G=android/app/build.gradle.kts
           sed -i 's#namespace = "com.a2r.a2r_contacts"#namespace = "com.a2r.names"#' $G
           sed -i 's#applicationId = "com.a2r.a2r_contacts"#applicationId = "com.a2r.names"#' $G
-          sed -i 's#signingConfig = signingConfigs.getByName("debug")#signingConfig = signingConfigs.getByName("release")#' $G
           K=$(find android/app/src/main/kotlin -name MainActivity.kt | head -1)
           sed -i 's#^package com.a2r.a2r_contacts#package com.a2r.names#' "$K"
-          sed -i 's#^    buildTypes {#    signingConfigs {\n        create("release") {\n            storeFile = file("../../keystore.jks")\n            storePassword = "a2rcontacts"\n            keyAlias = "a2r"\n            keyPassword = "a2rcontacts"\n        }\n    }\n\n    buildTypes {#' $G
           sed -i 's#^    buildTypes {#    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n\n    buildTypes {#' $G
           printf '%s\n' '' 'subprojects {' '    tasks.matching { it.name.contains("lintVital") }.configureEach { enabled = false }' '}' >> android/build.gradle.kts
           grep -q 'READ_CONTACTS' $M
@@ -80,7 +78,6 @@ jobs:
           grep -q 'android.permission.INTERNET' $M
           grep -q 'A2R Contacts' $M
           grep -q 'com.a2r.names' $G
-          grep -q 'create("release")' $G
           grep -q 'checkReleaseBuilds = false' $G
           grep -q 'lintVital' android/build.gradle.kts
           grep -q '^package com.a2r.names' "$K"
@@ -96,10 +93,23 @@ jobs:
           package com.a2r.names
 
           import android.app.Activity
+          import android.content.ContentProviderOperation
+          import android.content.ContentUris
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
+          import android.content.pm.PackageInfo
+          import android.content.pm.PackageManager
+          import android.database.Cursor
+          import android.net.Uri
           import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.ContactsContract
+          import android.provider.ContactsContract.CommonDataKinds
+          import android.provider.ContactsContract.Data
+          import android.provider.ContactsContract.RawContacts
+          import android.provider.Settings
           import android.provider.SimPhonebookContract
           import android.telephony.SubscriptionInfo
           import android.telephony.SubscriptionManager
@@ -108,64 +118,125 @@ jobs:
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodCall
           import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import java.security.MessageDigest
+          import java.util.concurrent.Executors
 
           class MainActivity : FlutterActivity() {
               private var pendingResult: MethodChannel.Result? = null
               private var pendingText: String = ""
+
+              // كل شغل الشريحة وجهات الاتصال بيتعمل في الخلفية، والنتيجة بترجع على الـ main thread.
+              private val worker = Executors.newSingleThreadExecutor()
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              private fun err(e: Throwable): String = e.javaClass.simpleName + ": " + (e.message ?: "")
+
+              private fun bg(result: MethodChannel.Result, block: () -> Any?) {
+                  worker.execute {
+                      val out: Any? = try {
+                          block()
+                      } catch (e: Throwable) {
+                          mapOf("ok" to false, "code" to "error", "message" to err(e))
+                      }
+                      mainHandler.post {
+                          try {
+                              result.success(out)
+                          } catch (_: Throwable) {
+                          }
+                      }
+                  }
+              }
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
                   MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/sim_info")
                       .setMethodCallHandler { call, result ->
                           when (call.method) {
-                              "list" -> {
-                                  try {
-                                      result.success(simList())
-                                  } catch (e: Throwable) {
-                                      result.error("sim_error", e.message, null)
+                              "list" -> bg(result) { simList() }
+                              "simAdn" -> bg(result) {
+                                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                                      mapOf("supported" to false, "legacy" to true, "files" to legacyFiles())
+                                  } else {
+                                      mapOf("supported" to true, "legacy" to false, "files" to simAdnFiles())
                                   }
                               }
-                              "simAdn" -> {
-                                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                                      result.success(mapOf("supported" to false, "files" to emptyList<Map<String, Any?>>()))
-                                  } else {
-                                      try {
-                                          result.success(mapOf("supported" to true, "files" to simAdnFiles()))
-                                      } catch (e: Throwable) {
-                                          result.error("sim_error", e.message, null)
-                                      }
-                                  }
+                              "simRead" -> {
+                                  val subId = call.argument<Int>("subscriptionId") ?: -1
+                                  bg(result) { simRead(subId) }
                               }
                               "simCopy" -> {
-                                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                                      result.error("unsupported", "needs Android 12 or newer", null)
-                                  } else {
-                                      val subId = call.argument<Int>("subscriptionId") ?: -1
-                                      val name = call.argument<String>("name") ?: ""
-                                      val number = call.argument<String>("number") ?: ""
-                                      try {
-                                          val uri = SimPhonebookContract.SimRecords.getContentUri(
-                                              subId,
-                                              SimPhonebookContract.ElementaryFiles.EF_ADN,
+                                  val subId = call.argument<Int>("subscriptionId") ?: -1
+                                  val name = call.argument<String>("name") ?: ""
+                                  val number = call.argument<String>("number") ?: ""
+                                  bg(result) { simCopy(subId, name, number) }
+                              }
+                              "simDelete" -> {
+                                  val subId = call.argument<Int>("subscriptionId") ?: -1
+                                  val record = call.argument<Int>("record") ?: -1
+                                  val name = call.argument<String>("name") ?: ""
+                                  val number = call.argument<String>("number") ?: ""
+                                  bg(result) { simDelete(subId, record, name, number) }
+                              }
+                              "simUpdate" -> {
+                                  val subId = call.argument<Int>("subscriptionId") ?: -1
+                                  val record = call.argument<Int>("record") ?: -1
+                                  val name = call.argument<String>("name") ?: ""
+                                  val number = call.argument<String>("number") ?: ""
+                                  val newName = call.argument<String>("newName") ?: ""
+                                  val newNumber = call.argument<String>("newNumber") ?: ""
+                                  bg(result) { simUpdate(subId, record, name, number, newName, newNumber) }
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/contacts")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "rawAccounts" -> bg(result) { rawAccounts() }
+                              "copyContact" -> {
+                                  val id = (call.argument<Any>("contactId")?.toString() ?: "").toLongOrNull() ?: -1L
+                                  val type = call.argument<String>("type")
+                                  val name = call.argument<String>("name")
+                                  val move = call.argument<Boolean>("move") ?: false
+                                  val newestOnly = call.argument<Boolean>("newestOnly") ?: false
+                                  bg(result) { copyContact(id, type, name, move, newestOnly) }
+                              }
+                              "deletePhone" -> {
+                                  val id = (call.argument<Any>("contactId")?.toString() ?: "").toLongOrNull() ?: -1L
+                                  val number = call.argument<String>("number") ?: ""
+                                  bg(result) { deletePhone(id, number) }
+                              }
+                              "addPhones" -> {
+                                  val rows = call.argument<List<Map<String, Any?>>>("rows") ?: emptyList()
+                                  bg(result) { addPhones(rows) }
+                              }
+                              "verifyApk" -> {
+                                  val path = call.argument<String>("path") ?: ""
+                                  bg(result) { verifyApk(path) }
+                              }
+                              "canInstall" -> {
+                                  result.success(
+                                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                          packageManager.canRequestPackageInstalls()
+                                      } else {
+                                          true
+                                      },
+                                  )
+                              }
+                              "openInstallSettings" -> {
+                                  try {
+                                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                          startActivity(
+                                              Intent(
+                                                  Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                  Uri.parse("package:$packageName"),
+                                              ),
                                           )
-                                          val values = ContentValues().apply {
-                                              if (name.isNotEmpty()) {
-                                                  put(SimPhonebookContract.SimRecords.NAME, name)
-                                              }
-                                              put(SimPhonebookContract.SimRecords.PHONE_NUMBER, number)
-                                          }
-                                          val inserted = contentResolver.insert(uri, values)
-                                          if (inserted == null) {
-                                              result.error("copy_failed", "the SIM did not accept the record", null)
-                                          } else {
-                                              result.success(true)
-                                          }
-                                      } catch (e: IllegalStateException) {
-                                          // الشريحة مليانة: الإدراج بيرمي IllegalStateException.
-                                          result.error("full", e.message, null)
-                                      } catch (e: Throwable) {
-                                          result.error("copy_error", e.message, null)
                                       }
+                                      result.success(true)
+                                  } catch (e: Throwable) {
+                                      result.success(false)
                                   }
                               }
                               else -> result.notImplemented()
@@ -180,6 +251,8 @@ jobs:
                           }
                       }
               }
+
+              // ------------------------------------------------------------ ملفات
 
               private fun openPicker(result: MethodChannel.Result) {
                   if (pendingResult != null) {
@@ -248,30 +321,365 @@ jobs:
                   }
               }
 
-              // بنجيب الشرايح المتاحة للكتابة بس (من غير أي أرقام سعة،
-              // لأن أرقام النظام على أجهزة كتير مش حقيقية).
-              private fun simAdnFiles(): List<Map<String, Any?>> {
-                  val out = ArrayList<Map<String, Any?>>()
+              // ------------------------------------------------------------ الشريحة
+
+              private class EfInfo(
+                  val subId: Int,
+                  val slot: Int,
+                  val maxRecords: Int,
+                  val recordCount: Int,
+                  val nameMax: Int,
+                  val phoneMax: Int,
+              )
+
+              private fun intCol(c: Cursor, name: String, fallback: Int): Int {
+                  val i = c.getColumnIndex(name)
+                  if (i < 0 || c.isNull(i)) return fallback
+                  return try { c.getInt(i) } catch (_: Throwable) { fallback }
+              }
+
+              private fun efInfos(): List<EfInfo> {
+                  val out = ArrayList<EfInfo>()
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return out
                   contentResolver.query(
                       SimPhonebookContract.ElementaryFiles.CONTENT_URI,
-                      null,
-                      null,
-                      null,
-                      null,
-                  )?.use { cursor ->
-                      val subIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.SUBSCRIPTION_ID)
-                      val slotIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.SLOT_INDEX)
-                      val efIndex = cursor.getColumnIndex(SimPhonebookContract.ElementaryFiles.EF_TYPE)
-                      while (cursor.moveToNext()) {
-                          val ef = if (efIndex >= 0) cursor.getInt(efIndex) else -1
+                      null, null, null, null,
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val ef = intCol(c, SimPhonebookContract.ElementaryFiles.EF_TYPE, -1)
                           if (ef != SimPhonebookContract.ElementaryFiles.EF_ADN) continue
-                          val item = HashMap<String, Any?>()
-                          item["subscriptionId"] = if (subIndex >= 0) cursor.getInt(subIndex) else -1
-                          item["slot"] = if (slotIndex >= 0) cursor.getInt(slotIndex) else -1
-                          out.add(item)
+                          out.add(
+                              EfInfo(
+                                  intCol(c, SimPhonebookContract.ElementaryFiles.SUBSCRIPTION_ID, -1),
+                                  intCol(c, SimPhonebookContract.ElementaryFiles.SLOT_INDEX, -1),
+                                  intCol(c, SimPhonebookContract.ElementaryFiles.MAX_RECORDS, 0),
+                                  intCol(c, SimPhonebookContract.ElementaryFiles.RECORD_COUNT, 0),
+                                  intCol(c, SimPhonebookContract.ElementaryFiles.NAME_MAX_LENGTH, 0),
+                                  intCol(c, SimPhonebookContract.ElementaryFiles.PHONE_NUMBER_MAX_LENGTH, 0),
+                              ),
+                          )
                       }
                   }
                   return out
+              }
+
+              private fun efInfo(subId: Int): EfInfo? = try {
+                  efInfos().firstOrNull { it.subId == subId }
+              } catch (_: Throwable) {
+                  null
+              }
+
+              private fun simAdnFiles(): List<Map<String, Any?>> = efInfos().map {
+                  mapOf(
+                      "subscriptionId" to it.subId,
+                      "slot" to it.slot,
+                      "maxRecords" to it.maxRecords,
+                      "recordCount" to it.recordCount,
+                      "nameMax" to it.nameMax,
+                      "phoneMax" to it.phoneMax,
+                  )
+              }
+
+              // أندرويد أقدم من 12: نستخدم الشرايح النشطة ونكتب عن طريق content://icc/adn/subId/N
+              private fun legacyFiles(): List<Map<String, Any?>> = simList().map {
+                  mapOf(
+                      "subscriptionId" to it["subscriptionId"],
+                      "slot" to it["slot"],
+                      "maxRecords" to 0,
+                      "recordCount" to 0,
+                      "nameMax" to 0,
+                      "phoneMax" to 0,
+                  )
+              }
+
+              private fun legacyUris(subId: Int): List<Uri> {
+                  val out = ArrayList<Uri>()
+                  if (subId >= 0) out.add(Uri.parse("content://icc/adn/subId/$subId"))
+                  // من غير subId بس لو في شريحة واحدة، عشان منكتبش على شريحة غلط.
+                  val active = try { simList().size } catch (_: Throwable) { 0 }
+                  if (active <= 1) out.add(Uri.parse("content://icc/adn"))
+                  return out
+              }
+
+              private fun simRead(subId: Int): Map<String, Any?> {
+                  val records = ArrayList<Map<String, Any?>>()
+                  var message = ""
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      try {
+                          val uri = SimPhonebookContract.SimRecords.getContentUri(
+                              subId,
+                              SimPhonebookContract.ElementaryFiles.EF_ADN,
+                          )
+                          val projection = arrayOf(
+                              SimPhonebookContract.SimRecords.RECORD_NUMBER,
+                              SimPhonebookContract.SimRecords.NAME,
+                              SimPhonebookContract.SimRecords.PHONE_NUMBER,
+                          )
+                          val c = contentResolver.query(uri, projection, null, null, null)
+                          if (c != null) {
+                              c.use {
+                                  while (it.moveToNext()) {
+                                      records.add(
+                                          mapOf(
+                                              "record" to it.getInt(0),
+                                              "name" to (it.getString(1) ?: ""),
+                                              "number" to (it.getString(2) ?: ""),
+                                          ),
+                                      )
+                                  }
+                              }
+                              return mapOf("ok" to true, "via" to "sim_records", "records" to records)
+                          }
+                          message = "SimRecords query returned null"
+                      } catch (e: Throwable) {
+                          message = err(e)
+                      }
+                  }
+                  for (uri in legacyUris(subId)) {
+                      try {
+                          val c = contentResolver.query(uri, null, null, null, null) ?: continue
+                          c.use {
+                              val ni = it.getColumnIndex("name")
+                              val nu = it.getColumnIndex("number")
+                              val id = it.getColumnIndex("_id")
+                              while (it.moveToNext()) {
+                                  records.add(
+                                      mapOf(
+                                          "record" to (if (id >= 0) it.getInt(id) else -1),
+                                          "name" to (if (ni >= 0) it.getString(ni) ?: "" else ""),
+                                          "number" to (if (nu >= 0) it.getString(nu) ?: "" else ""),
+                                      ),
+                                  )
+                              }
+                          }
+                          return mapOf("ok" to true, "via" to "icc", "records" to records)
+                      } catch (e: Throwable) {
+                          message = if (message.isEmpty()) err(e) else "$message | ${err(e)}"
+                      }
+                  }
+                  return mapOf("ok" to false, "code" to "read_failed", "message" to message, "records" to records)
+              }
+
+              private fun cleanNumber(raw: String): String {
+                  val sb = StringBuilder()
+                  for (ch in raw.trim()) {
+                      val d = Character.digit(ch, 10)
+                      if (d >= 0) {
+                          sb.append(('0' + d))
+                      } else if (ch == '+' && sb.isEmpty()) {
+                          sb.append('+')
+                      }
+                  }
+                  val s = sb.toString()
+                  return if (s == "+") "" else s
+              }
+
+              private fun hasNonAscii(s: String): Boolean = s.any { it.code > 0x7F }
+
+              // طول الاسم بعد الترميز زي ما الشريحة هتخزنه.
+              private fun encodedLength(name: String): Int {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      try {
+                          return SimPhonebookContract.SimRecords.getEncodedNameLength(contentResolver, name)
+                      } catch (_: Throwable) {
+                      }
+                  }
+                  return if (hasNonAscii(name)) name.length * 2 + 1 else name.length
+              }
+
+              private fun dropLastChar(s: String): String {
+                  val count = s.codePointCount(0, s.length)
+                  if (count <= 1) return ""
+                  return s.substring(0, s.offsetByCodePoints(0, count - 1))
+              }
+
+              // بيقص الاسم لحد ما يدخل في مساحة الشريحة (حروف كاملة، ومن غير مسافة في الآخر).
+              private fun fitName(name: String, max: Int, measure: (String) -> Int): String {
+                  var out = name.trim()
+                  if (max <= 0) return out
+                  var guard = 0
+                  while (out.isNotEmpty() && measure(out) > max && guard < 200) {
+                      out = dropLastChar(out).trimEnd()
+                      guard++
+                  }
+                  return out
+              }
+
+              private fun res(ok: Boolean, code: String, message: String, extra: Map<String, Any?> = emptyMap()): Map<String, Any?> {
+                  val m = HashMap<String, Any?>()
+                  m["ok"] = ok
+                  m["code"] = code
+                  m["message"] = message
+                  m.putAll(extra)
+                  return m
+              }
+
+              private fun simCopy(subId: Int, rawName: String, rawNumber: String): Map<String, Any?> {
+                  var number = cleanNumber(rawNumber)
+                  if (number.isEmpty()) return res(false, "invalid_number", "الرقم فاضي بعد التنضيف")
+                  val original = rawName.trim().ifEmpty { number }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      val ef = efInfo(subId)
+                      val phoneMax = ef?.phoneMax ?: 0
+                      if (phoneMax > 0 && number.length > phoneMax && number.startsWith("+20")) {
+                          number = "0" + number.substring(3)
+                      }
+                      if (phoneMax > 0 && number.length > phoneMax) {
+                          return res(false, "invalid_number", "الرقم أطول من المسموح على الشريحة ($phoneMax)", mapOf("number" to number))
+                      }
+                      val nameMax = ef?.nameMax ?: 0
+                      var name = fitName(original, nameMax) { encodedLength(it) }
+                      if (name.isEmpty()) name = number.take(if (nameMax > 0) nameMax else number.length)
+                      val shortened = name != original
+                      val extra = mapOf("name" to name, "number" to number, "shortened" to shortened)
+                      val values = ContentValues().apply {
+                          put(SimPhonebookContract.SimRecords.NAME, name)
+                          put(SimPhonebookContract.SimRecords.PHONE_NUMBER, number)
+                      }
+                      return try {
+                          val uri = contentResolver.insert(
+                              SimPhonebookContract.SimRecords.getContentUri(
+                                  subId,
+                                  SimPhonebookContract.ElementaryFiles.EF_ADN,
+                              ),
+                              values,
+                          )
+                          if (uri == null) {
+                              res(false, "rejected", "الشريحة مقبلتش السطر (insert رجع null)", extra)
+                          } else {
+                              res(true, "ok", "", extra)
+                          }
+                      } catch (e: IllegalStateException) {
+                          val after = efInfo(subId)
+                          if (after != null && after.maxRecords > 0 && after.recordCount >= after.maxRecords) {
+                              res(false, "full", "الشريحة مليانة (${after.recordCount} من ${after.maxRecords}) · ${err(e)}", extra)
+                          } else {
+                              res(false, "rejected", err(e), extra)
+                          }
+                      } catch (e: IllegalArgumentException) {
+                          res(false, "invalid", err(e), extra)
+                      } catch (e: SecurityException) {
+                          res(false, "permission", err(e), extra)
+                      } catch (e: Throwable) {
+                          res(false, "error", err(e), extra)
+                      }
+                  }
+                  // أندرويد 11 وأقدم: content://icc/adn
+                  val max = if (hasNonAscii(original)) 6 else 14
+                  var name = fitName(original, max) { it.length }
+                  if (name.isEmpty()) name = number.take(14)
+                  val shortened = name != original
+                  val extra = mapOf("name" to name, "number" to number, "shortened" to shortened)
+                  var last = ""
+                  for (uri in legacyUris(subId)) {
+                      try {
+                          val values = ContentValues().apply {
+                              put("tag", name)
+                              put("number", number)
+                          }
+                          val inserted = contentResolver.insert(uri, values)
+                          if (inserted != null) return res(true, "ok", "", extra)
+                          last = "الشريحة مقبلتش السطر (ممكن تكون مليانة أو الاسم/الرقم مش مقبول)"
+                      } catch (e: SecurityException) {
+                          return res(false, "permission", err(e), extra)
+                      } catch (e: Throwable) {
+                          last = err(e)
+                      }
+                  }
+                  return res(false, "rejected", last.ifEmpty { "مفيش طريقة كتابة على الشريحة" }, extra)
+              }
+
+              private fun q(s: String) = s.replace("'", "")
+
+              private fun simDelete(subId: Int, record: Int, name: String, number: String): Map<String, Any?> {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && record > 0) {
+                      return try {
+                          val n = contentResolver.delete(
+                              SimPhonebookContract.SimRecords.getItemUri(
+                                  subId,
+                                  SimPhonebookContract.ElementaryFiles.EF_ADN,
+                                  record,
+                              ),
+                              null,
+                              null,
+                          )
+                          if (n > 0) res(true, "ok", "") else res(false, "rejected", "الشريحة مسحتش السطر")
+                      } catch (e: Throwable) {
+                          res(false, "error", err(e))
+                      }
+                  }
+                  var last = ""
+                  for (uri in legacyUris(subId)) {
+                      try {
+                          val n = contentResolver.delete(uri, "tag='${q(name)}' AND number='${q(number)}'", null)
+                          if (n > 0) return res(true, "ok", "")
+                          last = "الشريحة مسحتش السطر"
+                      } catch (e: Throwable) {
+                          last = err(e)
+                      }
+                  }
+                  return res(false, "rejected", last)
+              }
+
+              private fun simUpdate(
+                  subId: Int,
+                  record: Int,
+                  name: String,
+                  number: String,
+                  newName: String,
+                  newNumber: String,
+              ): Map<String, Any?> {
+                  val cleaned = cleanNumber(newNumber)
+                  if (cleaned.isEmpty()) return res(false, "invalid_number", "الرقم فاضي بعد التنضيف")
+                  val wanted = newName.trim().ifEmpty { cleaned }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && record > 0) {
+                      val ef = efInfo(subId)
+                      var fitted = fitName(wanted, ef?.nameMax ?: 0) { encodedLength(it) }
+                      if (fitted.isEmpty()) fitted = cleaned
+                      return try {
+                          val values = ContentValues().apply {
+                              put(SimPhonebookContract.SimRecords.NAME, fitted)
+                              put(SimPhonebookContract.SimRecords.PHONE_NUMBER, cleaned)
+                          }
+                          val n = contentResolver.update(
+                              SimPhonebookContract.SimRecords.getItemUri(
+                                  subId,
+                                  SimPhonebookContract.ElementaryFiles.EF_ADN,
+                                  record,
+                              ),
+                              values,
+                              null,
+                              null,
+                          )
+                          if (n > 0) {
+                              res(true, "ok", "", mapOf("name" to fitted, "shortened" to (fitted != wanted)))
+                          } else {
+                              res(false, "rejected", "الشريحة مقبلتش التعديل")
+                          }
+                      } catch (e: Throwable) {
+                          res(false, "error", err(e))
+                      }
+                  }
+                  val max = if (hasNonAscii(wanted)) 6 else 14
+                  var fitted = fitName(wanted, max) { it.length }
+                  if (fitted.isEmpty()) fitted = cleaned.take(14)
+                  var last = ""
+                  for (uri in legacyUris(subId)) {
+                      try {
+                          val values = ContentValues().apply {
+                              put("tag", name)
+                              put("number", number)
+                              put("newTag", fitted)
+                              put("newNumber", cleaned)
+                          }
+                          val n = contentResolver.update(uri, values, null, null)
+                          if (n > 0) return res(true, "ok", "", mapOf("name" to fitted, "shortened" to (fitted != wanted)))
+                          last = "الشريحة مقبلتش التعديل"
+                      } catch (e: Throwable) {
+                          last = err(e)
+                      }
+                  }
+                  return res(false, "rejected", last)
               }
 
               private fun simList(): List<Map<String, Any?>> {
@@ -309,6 +717,443 @@ jobs:
                       out.add(item)
                   }
                   return out
+              }
+
+              // ------------------------------------------------------------ الحسابات والنقل
+
+              private val appTypeHints = listOf(
+                  "whatsapp", "telegram", "truecaller", "tachyon", "viber", "signal", "facebook",
+                  "imo", "botim", "skype", "duo", "line", "wechat", "linkedin", "zoom", "messenger",
+                  "snapchat", "instagram", "kik", "hike", "threema",
+              )
+
+              private fun isAppType(type: String?): Boolean {
+                  val t = (type ?: "").lowercase()
+                  if (t.isEmpty()) return false
+                  if (t == "com.google" || t.contains("sim")) return false
+                  return appTypeHints.any { t.contains(it) }
+              }
+
+              private fun rawAccounts(): List<Map<String, Any?>> {
+                  val counts = LinkedHashMap<String, Int>()
+                  val pairs = LinkedHashMap<String, Pair<String?, String?>>()
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+                      "${RawContacts.DELETED}=0",
+                      null,
+                      null,
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val type = c.getString(0)
+                          val name = c.getString(1)
+                          val key = (type ?: "") + "|" + (name ?: "")
+                          counts[key] = (counts[key] ?: 0) + 1
+                          if (!pairs.containsKey(key)) pairs[key] = Pair(type, name)
+                      }
+                  }
+                  return pairs.map { (key, pair) ->
+                      mapOf("type" to (pair.first ?: ""), "name" to (pair.second ?: ""), "count" to (counts[key] ?: 0))
+                  }
+              }
+
+              private class Raw(val id: Long, val type: String?, val name: String?)
+
+              private fun rawsOf(contactId: Long): List<Raw> {
+                  val out = ArrayList<Raw>()
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts._ID, RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+                      "${RawContacts.CONTACT_ID}=? AND ${RawContacts.DELETED}=0",
+                      arrayOf(contactId.toString()),
+                      null,
+                  )?.use { c ->
+                      while (c.moveToNext()) out.add(Raw(c.getLong(0), c.getString(1), c.getString(2)))
+                  }
+                  return out
+              }
+
+              private val copyMimes = setOf(
+                  CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Phone.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Email.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Photo.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Organization.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Note.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Website.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Event.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Nickname.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Im.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.Relation.CONTENT_ITEM_TYPE,
+                  CommonDataKinds.SipAddress.CONTENT_ITEM_TYPE,
+              )
+
+              private fun digitsKey(s: String?): String {
+                  var d = (s ?: "").filter { Character.digit(it, 10) >= 0 }
+                      .map { ('0' + Character.digit(it, 10)) }.joinToString("")
+                  if (d.startsWith("00")) d = d.substring(2)
+                  if (d.startsWith("20") && d.length >= 11) d = "0" + d.substring(2)
+                  return d
+              }
+
+              private fun rowKey(mime: String, data1: String?): String {
+                  val v = if (mime == CommonDataKinds.Phone.CONTENT_ITEM_TYPE) digitsKey(data1) else (data1 ?: "").trim().lowercase()
+                  return "$mime|$v"
+              }
+
+              private class Row(val mime: String, val values: ContentValues, val key: String, val hasBlob: Boolean)
+
+              private fun readRows(rawIds: List<Long>): List<Row> {
+                  if (rawIds.isEmpty()) return emptyList()
+                  val out = ArrayList<Row>()
+                  val cols = ArrayList<String>()
+                  cols.add(Data.MIMETYPE)
+                  for (i in 1..15) cols.add("data$i")
+                  contentResolver.query(
+                      Data.CONTENT_URI,
+                      cols.toTypedArray(),
+                      "${Data.RAW_CONTACT_ID} IN (${rawIds.joinToString(",")})",
+                      null,
+                      null,
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val mime = c.getString(0) ?: continue
+                          if (mime !in copyMimes) continue
+                          val cv = ContentValues()
+                          cv.put(Data.MIMETYPE, mime)
+                          var blob = false
+                          for (i in 1..15) {
+                              val col = "data$i"
+                              when (c.getType(i)) {
+                                  Cursor.FIELD_TYPE_BLOB -> { cv.put(col, c.getBlob(i)); blob = true }
+                                  Cursor.FIELD_TYPE_INTEGER -> cv.put(col, c.getLong(i))
+                                  Cursor.FIELD_TYPE_FLOAT -> cv.put(col, c.getDouble(i))
+                                  Cursor.FIELD_TYPE_STRING -> cv.put(col, c.getString(i))
+                                  else -> {}
+                              }
+                          }
+                          if (mime == CommonDataKinds.Photo.CONTENT_ITEM_TYPE && !blob) continue
+                          out.add(Row(mime, cv, rowKey(mime, cv.getAsString("data1")), blob))
+                      }
+                  }
+                  return out
+              }
+
+              private fun readDisplayPhoto(rawId: Long): ByteArray? = try {
+                  val uri = Uri.withAppendedPath(
+                      ContentUris.withAppendedId(RawContacts.CONTENT_URI, rawId),
+                      RawContacts.DisplayPhoto.CONTENT_DIRECTORY,
+                  )
+                  contentResolver.openAssetFileDescriptor(uri, "r")?.use { fd ->
+                      fd.createInputStream().use { it.readBytes() }
+                  }
+              } catch (_: Throwable) {
+                  null
+              }
+
+              private fun writeDisplayPhoto(rawId: Long, bytes: ByteArray): Boolean = try {
+                  val uri = Uri.withAppendedPath(
+                      ContentUris.withAppendedId(RawContacts.CONTENT_URI, rawId),
+                      RawContacts.DisplayPhoto.CONTENT_DIRECTORY,
+                  )
+                  contentResolver.openAssetFileDescriptor(uri, "rw")?.use { fd ->
+                      fd.createOutputStream().use { it.write(bytes) }
+                  }
+                  true
+              } catch (_: Throwable) {
+                  false
+              }
+
+              /**
+               * بينسخ جهة اتصال لحساب (type/name، والاتنين null = الجهاز).
+               * لو move: بيمسح نسخ الحسابات القديمة بس (RawContacts بالـ id)، مش الجهة كلها،
+               * ومبيلمسش أبدًا نسخ تطبيقات زي واتساب وتليجرام.
+               */
+              private fun copyContact(
+                  contactId: Long,
+                  targetTypeIn: String?,
+                  targetNameIn: String?,
+                  move: Boolean,
+                  newestOnly: Boolean = false,
+              ): Map<String, Any?> {
+                  if (contactId < 0) return res(false, "not_found", "رقم الجهة مش صحيح")
+                  val targetType = targetTypeIn?.ifEmpty { null }
+                  val targetName = targetNameIn?.ifEmpty { null }
+                  val raws = rawsOf(contactId)
+                  if (raws.isEmpty()) return res(false, "not_found", "الجهة مش موجودة")
+                  fun isTarget(r: Raw) = (r.type ?: "") == (targetType ?: "") && (r.name ?: "") == (targetName ?: "")
+                  val target = if (newestOnly) null else raws.firstOrNull { isTarget(it) }
+                  var deletable = raws.filter { !isTarget(it) && !isAppType(it.type) && !(it.type ?: "").lowercase().contains("sim") }
+                  var sources = raws.filter { !isTarget(it) && !isAppType(it.type) }
+                  if (sources.isEmpty()) sources = raws.filter { !isTarget(it) }
+                  if (newestOnly) {
+                      // جهة لسه متعملة: ننقل النسخة الجديدة بس، حتى لو أندرويد دمجها مع جهة قديمة بنفس الاسم.
+                      val newest = raws.maxByOrNull { it.id }
+                      if (newest == null || isTarget(newest)) {
+                          return res(true, "already", "الجهة موجودة على الحساب ده", mapOf("copied" to 0, "deleted" to 0))
+                      }
+                      sources = listOf(newest)
+                      deletable = deletable.filter { it.id == newest.id }
+                  }
+                  if (sources.isEmpty()) {
+                      return res(true, "already", "الجهة موجودة على الحساب ده", mapOf("copied" to 0, "deleted" to 0))
+                  }
+
+                  val existing = HashSet<String>()
+                  var targetHasName = false
+                  var targetHasPhoto = false
+                  if (target != null) {
+                      for (r in readRows(listOf(target.id))) {
+                          existing.add(r.key)
+                          if (r.mime == CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE) targetHasName = true
+                          if (r.mime == CommonDataKinds.Photo.CONTENT_ITEM_TYPE) targetHasPhoto = true
+                      }
+                  }
+                  var fullPhoto: ByteArray? = null
+                  if (!targetHasPhoto) {
+                      for (s in sources) {
+                          fullPhoto = readDisplayPhoto(s.id)
+                          if (fullPhoto != null && fullPhoto.isNotEmpty()) break
+                          fullPhoto = null
+                      }
+                  }
+                  val rows = ArrayList<Row>()
+                  var haveName = targetHasName
+                  var havePhoto = targetHasPhoto
+                  var thumbRow: Row? = null
+                  for (r in readRows(sources.map { it.id })) {
+                      when (r.mime) {
+                          CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE -> {
+                              if (haveName) continue
+                              haveName = true
+                              rows.add(r)
+                          }
+                          CommonDataKinds.Photo.CONTENT_ITEM_TYPE -> {
+                              if (havePhoto) continue
+                              havePhoto = true
+                              if (fullPhoto != null) thumbRow = r else rows.add(r)
+                          }
+                          else -> {
+                              if (existing.contains(r.key)) continue
+                              existing.add(r.key)
+                              rows.add(r)
+                          }
+                      }
+                  }
+                  val phonesWanted = rows.count { it.mime == CommonDataKinds.Phone.CONTENT_ITEM_TYPE }
+
+                  val ops = ArrayList<ContentProviderOperation>()
+                  if (target == null) {
+                      ops.add(
+                          ContentProviderOperation.newInsert(RawContacts.CONTENT_URI)
+                              .withValue(RawContacts.ACCOUNT_TYPE, targetType)
+                              .withValue(RawContacts.ACCOUNT_NAME, targetName)
+                              .build(),
+                      )
+                  }
+                  for (r in rows) {
+                      val b = ContentProviderOperation.newInsert(Data.CONTENT_URI)
+                      if (target == null) b.withValueBackReference(Data.RAW_CONTACT_ID, 0) else b.withValue(Data.RAW_CONTACT_ID, target.id)
+                      b.withValues(r.values)
+                      ops.add(b.build())
+                  }
+                  var newRawId = target?.id ?: -1L
+                  if (ops.isNotEmpty()) {
+                      val results = contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                      if (target == null) {
+                          val uri = results.firstOrNull()?.uri ?: return res(false, "rejected", "الحساب مقبلش جهة جديدة")
+                          newRawId = ContentUris.parseId(uri)
+                      }
+                  }
+                  if (fullPhoto != null && newRawId > 0) {
+                      if (!writeDisplayPhoto(newRawId, fullPhoto)) {
+                          val t = thumbRow
+                          if (t != null) {
+                              try {
+                                  val cv = ContentValues(t.values)
+                                  cv.put(Data.RAW_CONTACT_ID, newRawId)
+                                  contentResolver.insert(Data.CONTENT_URI, cv)
+                              } catch (_: Throwable) {
+                              }
+                          }
+                      }
+                  }
+
+                  // نتأكد إن النسخة الجديدة فيها الأرقام قبل ما نمسح أي حاجة.
+                  var phonesThere = 0
+                  contentResolver.query(
+                      Data.CONTENT_URI,
+                      arrayOf(Data._ID),
+                      "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?",
+                      arrayOf(newRawId.toString(), CommonDataKinds.Phone.CONTENT_ITEM_TYPE),
+                      null,
+                  )?.use { phonesThere = it.count }
+                  if (target == null && phonesThere < phonesWanted) {
+                      return res(
+                          false,
+                          "verify_failed",
+                          "النسخة الجديدة ناقصة أرقام ($phonesThere من $phonesWanted)، مفيش حاجة اتمسحت",
+                          mapOf("rawId" to newRawId),
+                      )
+                  }
+                  var deleted = 0
+                  val failures = ArrayList<String>()
+                  if (move) {
+                      for (r in deletable) {
+                          if (r.id == newRawId) continue
+                          try {
+                              deleted += contentResolver.delete(ContentUris.withAppendedId(RawContacts.CONTENT_URI, r.id), null, null)
+                          } catch (e: Throwable) {
+                              failures.add(err(e))
+                          }
+                      }
+                  }
+                  var newContactId = -1L
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts.CONTACT_ID),
+                      "${RawContacts._ID}=?",
+                      arrayOf(newRawId.toString()),
+                      null,
+                  )?.use { if (it.moveToFirst()) newContactId = it.getLong(0) }
+                  val appOnly = deletable.isEmpty() && raws.any { isAppType(it.type) }
+                  return res(
+                      failures.isEmpty(),
+                      if (failures.isEmpty()) "ok" else "partial",
+                      failures.joinToString(" | "),
+                      mapOf(
+                          "rawId" to newRawId,
+                          "contactId" to newContactId.toString(),
+                          "copied" to rows.size,
+                          "deleted" to deleted,
+                          "appOnly" to appOnly,
+                      ),
+                  )
+              }
+
+              // بيمسح رقم واحد من جهة الاتصال (من كل الحسابات العادية، مش من نسخ التطبيقات).
+              private fun deletePhone(contactId: Long, number: String): Map<String, Any?> {
+                  val wanted = digitsKey(number)
+                  val rows = ArrayList<Map<String, Any?>>()
+                  val ids = ArrayList<Long>()
+                  contentResolver.query(
+                      Data.CONTENT_URI,
+                      arrayOf(
+                          Data._ID,
+                          Data.RAW_CONTACT_ID,
+                          CommonDataKinds.Phone.NUMBER,
+                          CommonDataKinds.Phone.TYPE,
+                          CommonDataKinds.Phone.LABEL,
+                          RawContacts.ACCOUNT_TYPE,
+                      ),
+                      "${Data.CONTACT_ID}=? AND ${Data.MIMETYPE}=?",
+                      arrayOf(contactId.toString(), CommonDataKinds.Phone.CONTENT_ITEM_TYPE),
+                      null,
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val value = c.getString(2) ?: ""
+                          if (value.trim() != number.trim() && (wanted.isEmpty() || digitsKey(value) != wanted)) continue
+                          if (isAppType(c.getString(5))) continue
+                          ids.add(c.getLong(0))
+                          rows.add(
+                              mapOf(
+                                  "rawId" to c.getLong(1),
+                                  "number" to value,
+                                  "type" to (if (c.isNull(3)) 2 else c.getInt(3)),
+                                  "label" to c.getString(4),
+                              ),
+                          )
+                      }
+                  }
+                  if (ids.isEmpty()) return res(false, "not_found", "الرقم مش موجود على الجهة")
+                  var deleted = 0
+                  for (id in ids) {
+                      deleted += contentResolver.delete(ContentUris.withAppendedId(Data.CONTENT_URI, id), null, null)
+                  }
+                  return res(deleted > 0, if (deleted > 0) "ok" else "rejected", "", mapOf("deleted" to deleted, "rows" to rows))
+              }
+
+              // بيرجع أرقام اتمسحت (للتراجع).
+              private fun addPhones(rows: List<Map<String, Any?>>): Map<String, Any?> {
+                  var added = 0
+                  val failures = ArrayList<String>()
+                  for (row in rows) {
+                      try {
+                          val rawId = (row["rawId"] as? Number)?.toLong() ?: continue
+                          val cv = ContentValues().apply {
+                              put(Data.RAW_CONTACT_ID, rawId)
+                              put(Data.MIMETYPE, CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                              put(CommonDataKinds.Phone.NUMBER, row["number"] as? String ?: "")
+                              put(CommonDataKinds.Phone.TYPE, (row["type"] as? Number)?.toInt() ?: CommonDataKinds.Phone.TYPE_MOBILE)
+                              val label = row["label"] as? String
+                              if (label != null) put(CommonDataKinds.Phone.LABEL, label)
+                          }
+                          if (contentResolver.insert(Data.CONTENT_URI, cv) != null) added++ else failures.add("insert null")
+                      } catch (e: Throwable) {
+                          failures.add(err(e))
+                      }
+                  }
+                  return res(failures.isEmpty(), if (failures.isEmpty()) "ok" else "partial", failures.joinToString(" | "), mapOf("added" to added))
+              }
+
+              // ------------------------------------------------------------ التحديث
+
+              private fun certSet(info: PackageInfo?): Set<String> {
+                  if (info == null) return emptySet()
+                  val out = HashSet<String>()
+                  val md = MessageDigest.getInstance("SHA-256")
+                  val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      val si = info.signingInfo
+                      if (si == null) {
+                          null
+                      } else if (si.hasMultipleSigners()) {
+                          si.apkContentsSigners
+                      } else {
+                          si.signingCertificateHistory
+                      }
+                  } else {
+                      @Suppress("DEPRECATION")
+                      info.signatures
+                  }
+                  if (sigs != null) {
+                      for (s in sigs) {
+                          out.add(md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) })
+                      }
+                  }
+                  return out
+              }
+
+              @Suppress("DEPRECATION")
+              private fun verifyApk(path: String): Map<String, Any?> {
+                  val file = File(path)
+                  if (!file.exists() || file.length() <= 0) return res(false, "missing", "الملف مش موجود")
+                  val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      PackageManager.GET_SIGNING_CERTIFICATES
+                  } else {
+                      PackageManager.GET_SIGNATURES
+                  }
+                  val archive = packageManager.getPackageArchiveInfo(path, flags)
+                      ?: return res(false, "not_apk", "الملف مش APK سليم")
+                  if (archive.packageName != packageName) {
+                      return res(false, "package", "الملف لتطبيق تاني (${archive.packageName})")
+                  }
+                  val installed = packageManager.getPackageInfo(packageName, flags)
+                  val newCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archive.longVersionCode else archive.versionCode.toLong()
+                  val oldCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) installed.longVersionCode else installed.versionCode.toLong()
+                  if (newCode <= oldCode) {
+                      return res(false, "old", "النسخة دي مش أحدث من اللي عندك")
+                  }
+                  val a = certSet(archive)
+                  val b = certSet(installed)
+                  if (a.isEmpty() || b.isEmpty()) {
+                      // النظام مقدرش يقرا التوقيع؛ أندرويد نفسه هيرفض التسطيب لو التوقيع مختلف.
+                      return res(true, "cert_unknown", "", mapOf("version" to (archive.versionName ?: "")))
+                  }
+                  if (a.intersect(b).isEmpty()) {
+                      return res(false, "cert", "توقيع الملف مختلف عن التطبيق المتسطب")
+                  }
+                  return res(true, "ok", "", mapOf("version" to (archive.versionName ?: "")))
               }
           }
           KOTLIN
@@ -378,10 +1223,164 @@ jobs:
             flutter: \
             '  uses-material-design: true' > pubspec.yaml
 
-      - name: Signing key
+      # توقيع ثابت — كل نسخة بنفس التوقيع، فالتحديث بيتثبت فوق القديم.
+      # المفتاح بيتعمل من «جملة سر» واحدة في Secrets باسم A2R_SIGN_SECRET (مفيش ملف مفتاح في الريبو خالص).
+      - name: Signing key (ثابت من A2R_SIGN_SECRET)
         if: steps.files.outputs.ready == 'true'
+        env:
+          A2R_SIGN_SECRET: ${{ secrets.A2R_SIGN_SECRET }}
         run: |
-          printf '%s' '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' | base64 -d > keystore.jks
+          set -e
+          if [ ${#A2R_SIGN_SECRET} -lt 12 ]; then
+            echo "::error title=التوقيع::مفيش A2R_SIGN_SECRET"
+            echo "### ❌ مفيش A2R_SIGN_SECRET (أو أقصر من 12 حرف) — البناء وقف ومفيش مفتاح مؤقت" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          KS_DIR="$RUNNER_TEMP/a2rks"
+          mkdir -p "$KS_DIR"
+          chmod 700 "$KS_DIR"
+          cat > "$KS_DIR/a2r_sign.py" <<'PYSIGN'
+          #!/usr/bin/env python3
+          # A2R Contacts: deterministic signing key from ONE secret phrase (GitHub secret A2R_SIGN_SECRET).
+          # Same phrase -> same RSA key + same certificate on every build -> APK signature never changes.
+          # Pure Python (no pip). Writes key.pem + cert.pem; the workflow packs them into a .p12 with openssl.
+          import hashlib, hmac, sys, os
+
+          def drbg(seed):
+              c = 0
+              while True:
+                  yield hashlib.sha256(seed + c.to_bytes(8, 'big')).digest()
+                  c += 1
+
+          class Rnd:
+              def __init__(self, seed):
+                  self.g = drbg(seed); self.buf = b''
+              def bytes(self, n):
+                  while len(self.buf) < n:
+                      self.buf += next(self.g)
+                  out, self.buf = self.buf[:n], self.buf[n:]
+                  return out
+              def int_below(self, n):
+                  k = (n.bit_length() + 7) // 8 + 8
+                  return int.from_bytes(self.bytes(k), 'big') % n
+
+          SMALL = [p for p in range(3, 2000, 2) if all(p % d for d in range(3, int(p ** 0.5) + 1, 2))]
+
+          def is_probable_prime(n, r):
+              if n < 2: return False
+              for p in SMALL:
+                  if n % p == 0: return n == p
+              d, s = n - 1, 0
+              while d % 2 == 0: d //= 2; s += 1
+              for _ in range(48):
+                  a = 2 + r.int_below(n - 3)
+                  x = pow(a, d, n)
+                  if x in (1, n - 1): continue
+                  for _ in range(s - 1):
+                      x = pow(x, 2, n)
+                      if x == n - 1: break
+                  else:
+                      return False
+              return True
+
+          def gen_prime(r, bits, e):
+              while True:
+                  c = int.from_bytes(r.bytes(bits // 8), 'big') | (3 << (bits - 2)) | 1
+                  if (c - 1) % e == 0: continue
+                  if is_probable_prime(c, r): return c
+
+          def der_len(n):
+              if n < 0x80: return bytes([n])
+              b = n.to_bytes((n.bit_length() + 7) // 8, 'big'); return bytes([0x80 | len(b)]) + b
+          def tlv(tag, body): return bytes([tag]) + der_len(len(body)) + body
+          def dint(v):
+              b = v.to_bytes(max(1, (v.bit_length() + 8) // 8), 'big'); return tlv(0x02, b)
+          def seq(*xs): return tlv(0x30, b''.join(xs))
+          def oid(s):
+              p = [int(x) for x in s.split('.')]; out = bytes([40 * p[0] + p[1]])
+              for v in p[2:]:
+                  enc = [v & 0x7f]; v >>= 7
+                  while v: enc.append(0x80 | (v & 0x7f)); v >>= 7
+                  out += bytes(reversed(enc))
+              return tlv(0x06, out)
+          def utf8(s): return tlv(0x0c, s.encode())
+          def gtime(s): return tlv(0x18, s.encode())
+          def pem(label, der):
+              import base64
+              b = base64.b64encode(der).decode()
+              return f'-----BEGIN {label}-----\n' + '\n'.join(b[i:i + 64] for i in range(0, len(b), 64)) + f'\n-----END {label}-----\n'
+
+          def build(secret):
+              seed = hmac.new(secret.encode(), b'a2r-contacts-apk-signing-v1', hashlib.sha256).digest()
+              r = Rnd(seed); e = 65537
+              while True:
+                  p = gen_prime(r, 1024, e); q = gen_prime(r, 1024, e)
+                  if p == q: continue
+                  if p < q: p, q = q, p
+                  n = p * q
+                  if n.bit_length() == 2048: break
+              d = pow(e, -1, (p - 1) * (q - 1))
+              key = seq(dint(0), dint(n), dint(e), dint(d), dint(p), dint(q), dint(d % (p - 1)), dint(d % (q - 1)), dint(pow(q, -1, p)))
+              sha256rsa = seq(oid('1.2.840.113549.1.1.11'), tlv(0x05, b''))
+              name = seq(tlv(0x31, seq(oid('2.5.4.3'), utf8('A2R Contacts'))), tlv(0x31, seq(oid('2.5.4.10'), utf8('A2R'))))
+              spki = seq(seq(oid('1.2.840.113549.1.1.1'), tlv(0x05, b'')), tlv(0x03, b'\x00' + seq(dint(n), dint(e))))
+              tbs = seq(tlv(0xa0, dint(2)), dint(1), sha256rsa, name,
+                        seq(gtime('20260101000000Z'), gtime('20760101000000Z')), name, spki)
+              h = hashlib.sha256(tbs).digest()
+              di = seq(seq(oid('2.16.840.1.101.3.4.2.1'), tlv(0x05, b'')), tlv(0x04, h))
+              k = 256
+              em = b'\x00\x01' + b'\xff' * (k - len(di) - 3) + b'\x00' + di
+              sig = pow(int.from_bytes(em, 'big'), d, n).to_bytes(k, 'big')
+              cert = seq(tbs, sha256rsa, tlv(0x03, b'\x00' + sig))
+              return pem('RSA PRIVATE KEY', key), pem('CERTIFICATE', cert), hashlib.sha256(cert).hexdigest()
+
+          if __name__ == '__main__':
+              secret = os.environ.get('A2R_SIGN_SECRET', '')
+              if len(secret) < 12:
+                  print('secret too short'); sys.exit(2)
+              out = sys.argv[1] if len(sys.argv) > 1 else '.'
+              k, c, fp = build(secret)
+              open(os.path.join(out, 'key.pem'), 'w').write(k)
+              open(os.path.join(out, 'cert.pem'), 'w').write(c)
+              print('cert sha256:', fp)
+          PYSIGN
+          python3 "$KS_DIR/a2r_sign.py" "$KS_DIR"
+          PW=$(printf '%s' "$A2R_SIGN_SECRET:a2r-contacts-store" | sha256sum | cut -c1-32)
+          echo "::add-mask::$PW"
+          openssl pkcs12 -export -inkey "$KS_DIR/key.pem" -in "$KS_DIR/cert.pem" -name a2r -passout "pass:$PW" \
+            -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256 -out "$KS_DIR/a2r.p12"
+          rm -f "$KS_DIR/key.pem" "$KS_DIR/a2r_sign.py"
+          FP=$(openssl x509 -in "$KS_DIR/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)
+          echo "A2R_KS=$KS_DIR/a2r.p12" >> "$GITHUB_ENV"
+          echo "A2R_KS_PW=$PW" >> "$GITHUB_ENV"
+          echo "A2R_CERT_FP=$FP" >> "$GITHUB_ENV"
+          python3 - <<'PYGR'
+          import glob, re
+          f = glob.glob('android/app/build.gradle.kts')
+          assert f, 'build.gradle.kts not found'
+          f = f[0]
+          s = open(f, encoding='utf-8').read()
+          cfg = (
+              '    signingConfigs {\n'
+              '        create("a2r") {\n'
+              '            storeFile = file(System.getenv("A2R_KS"))\n'
+              '            storeType = "pkcs12"\n'
+              '            storePassword = System.getenv("A2R_KS_PW")\n'
+              '            keyAlias = "a2r"\n'
+              '            keyPassword = System.getenv("A2R_KS_PW")\n'
+              '            enableV1Signing = true\n'
+              '            enableV2Signing = true\n'
+              '        }\n'
+              '    }\n\n')
+          assert s.count('    buildTypes {') == 1, 'buildTypes block not found'
+          s = s.replace('    buildTypes {', cfg + '    buildTypes {', 1)
+          s, n = re.subn(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)', 'signingConfig = signingConfigs.getByName("a2r")', s)
+          assert n == 1, 'release signingConfig line not found'
+          open(f, 'w', encoding='utf-8').write(s)
+          print(s)
+          PYGR
+          echo "### 🔏 التوقيع ثابت — بصمة الشهادة: \`$FP\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "(لازم البصمة دي تفضل هي هي في كل نسخة)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Version
         id: v
@@ -401,6 +1400,20 @@ jobs:
             --build-number=${{ steps.v.outputs.code }} \
             --dart-define=APP_VERSION=${{ steps.v.outputs.version }} \
             --dart-define=APP_ID=com.a2r.names
+          AS=$(ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1)apksigner
+          F=build/app/outputs/flutter-apk/app-release.apk
+          if [ -x "$AS" ]; then
+            GOT=$("$AS" verify --print-certs "$F" | grep -m1 'SHA-256 digest' | awk '{print $NF}')
+            echo "cert SHA-256: $GOT"
+            WANT=$(echo "${A2R_CERT_FP:-}" | tr -d ':' | tr 'A-F' 'a-f')
+            if [ -z "$GOT" ] || { [ -n "$WANT" ] && [ "$GOT" != "$WANT" ]; }; then
+              echo "::error title=التوقيع::الـ APK متوقع بمفتاح غير المتوقع ($GOT)"
+              exit 1
+            fi
+            echo "- توقيع الـ APK (SHA-256): \`$GOT\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=التوقيع::apksigner مش موجود، متعملش تحقق من التوقيع"
+          fi
 
       - name: Release
         if: steps.files.outputs.ready == 'true'
