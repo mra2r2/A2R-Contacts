@@ -1667,38 +1667,9 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// عدد الأسماء اللي على الشريحة (محسوب من السجلات). null معناها مش معروف.
-  int? _simFilled(Map<String, dynamic> file) {
-    final filled = (file['filled'] as num?)?.toInt() ?? -1;
-    return filled < 0 ? null : filled;
-  }
-
-  /// سعة الشريحة اللي النظام بيقولها. صفر معناها مش معروفة.
-  int _simMax(Map<String, dynamic> file) {
-    final max = (file['max'] as num?)?.toInt() ?? 0;
-    return max < 0 ? 0 : max;
-  }
-
-  /// المساحة الفاضية. null معناها مش معروفة (فمش بنوعد برقم).
-  int? _simFree(Map<String, dynamic> file) {
-    final filled = _simFilled(file);
-    final max = _simMax(file);
-    if (filled == null || max <= 0) return null;
-    final free = max - filled;
-    return free < 0 ? 0 : free;
-  }
-
-  /// «عليها 1 من 120» — بنقول المسجل مش «فاضي»، لأن رقم النظام مش مضمون.
-  String _simSpaceLabel(Map<String, dynamic> file) {
-    final filled = _simFilled(file);
-    final max = _simMax(file);
-    if (filled == null) return max > 0 ? 'السعة $max' : 'المساحة مش معروفة';
-    if (max > 0 && filled >= max) return 'مليانة ($filled من $max)';
-    if (max > 0) return 'عليها $filled من $max';
-    return 'عليها $filled';
-  }
-
-  /// صف شريحة واحدة في نافذة اختيار الشريحة: الاسم والمساحة.
+  /// صف شريحة واحدة في نافذة اختيار الشريحة.
+  /// مفيش أرقام مساحة هنا بالقصد: أرقام السعة اللي بتيجي من النظام
+  /// مش حقيقية على أجهزة كتير، فالاعتماد على محاولة الكتابة نفسها.
   Widget _simChoiceRow({
     required Map<String, dynamic> file,
     required bool selected,
@@ -1706,49 +1677,31 @@ class _HomePageState extends State<HomePage> {
   }) {
     final scheme = Theme.of(context).colorScheme;
     final slot = ((file['slot'] as num?)?.toInt() ?? 0) + 1;
-    final free = _simFree(file);
-    final full = free != null && free <= 0;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Material(
-        color: selected && !full
+        color: selected
             ? scheme.primary.withValues(alpha: 0.12)
             : Colors.transparent,
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
-          onTap: full ? null : onTap,
+          onTap: onTap,
           borderRadius: BorderRadius.circular(10),
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
             child: Row(
               children: [
                 Icon(
-                  selected && !full
+                  selected
                       ? Icons.radio_button_checked
                       : Icons.radio_button_unchecked,
                   size: 20,
-                  color: full
-                      ? scheme.outline
-                      : (selected ? scheme.primary : scheme.outline),
+                  color: selected ? scheme.primary : scheme.outline,
                 ),
                 const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'SIM $slot',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: full ? scheme.outline : null,
-                        ),
-                      ),
-                      Text(
-                        _simSpaceLabel(file),
-                        style: TextStyle(fontSize: 12, color: scheme.outline),
-                      ),
-                    ],
-                  ),
+                Text(
+                  'SIM $slot',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
               ],
             ),
@@ -1796,16 +1749,10 @@ class _HomePageState extends State<HomePage> {
     final picked = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (context) {
-        var pick = info.files.indexWhere((file) {
-          final free = _simFree(file);
-          return free == null || free > 0;
-        });
-        if (pick < 0) pick = 0;
+        var pick = 0;
         return StatefulBuilder(
           builder: (context, setDialog) {
             final target = info.files[pick];
-            final free = _simFree(target);
-            final full = free != null && free <= 0;
             final slot = ((target['slot'] as num?)?.toInt() ?? 0) + 1;
             final scheme = Theme.of(context).colorScheme;
             return AlertDialog(
@@ -1836,15 +1783,13 @@ class _HomePageState extends State<HomePage> {
                       'هينسخ اسم ورقم بس، من غير صورة ولا أرقام زيادة.',
                       style: TextStyle(fontSize: 12.5, color: scheme.outline),
                     ),
-                    if (free != null && total > free)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Text(
-                          'الفاضي على الشريحة $free بس، '
-                          'فـ ${total - free} ممكن يترفضوا.',
-                          style: TextStyle(fontSize: 12.5, color: scheme.error),
-                        ),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'لو الشريحة مليانة هوقف وأقولك اتنسخ كام وفاضل كام.',
+                        style: TextStyle(fontSize: 12.5, color: scheme.outline),
                       ),
+                    ),
                   ],
                 ),
               ),
@@ -1854,9 +1799,8 @@ class _HomePageState extends State<HomePage> {
                   child: const Text('إلغاء'),
                 ),
                 TextButton(
-                  onPressed:
-                      full ? null : () => Navigator.pop(context, target),
-                  child: Text(full ? 'الشريحة مليانة' : 'انسخ'),
+                  onPressed: () => Navigator.pop(context, target),
+                  child: const Text('انسخ'),
                 ),
               ],
             );
@@ -1877,17 +1821,25 @@ class _HomePageState extends State<HomePage> {
     });
     var done = 0;
     var failed = 0;
-    var fullHit = false;
+    var streak = 0;
+    var stop = '';
     for (final row in rows) {
       final name = _unnamed(row) ? '' : row.name.trim();
       final res = await simCopyRecord(subscriptionId, name, row.number.trim());
       if (res == 'ok') {
         done++;
+        streak = 0;
       } else if (res == 'full') {
-        fullHit = true;
+        stop = 'full';
         break;
       } else {
         failed++;
+        streak++;
+        // 3 رفض ورا بعض معناها إن الشريحة مش بتقبل زيادة، فبنوقف.
+        if (streak >= 3) {
+          stop = 'refused';
+          break;
+        }
       }
       if (!mounted) return;
       setState(() => _moveDone = done + failed);
@@ -1898,11 +1850,15 @@ class _HomePageState extends State<HomePage> {
       _busy = false;
       _moving = false;
       _progressLabel = 'بينقل';
-      _status = fullHit
-          ? 'الشريحة مليانة: اتنسخ $done رقم، وفاضل $rest مكانهم مش موجود'
-              '${failed > 0 ? ' · فشل $failed' : ''}'
-          : 'اتنسخ $done رقم على SIM $slot'
-              '${failed > 0 ? ' · فشل $failed (رقم مش مقبول على الشريحة)' : ''}';
+      if (stop == 'full') {
+        _status = 'الشريحة مليانة: اتنسخ $done رقم، وفاضل $rest مكانهم مش موجود'
+            '${failed > 0 ? ' · فشل $failed' : ''}';
+      } else if (stop == 'refused') {
+        _status = 'الشريحة وقفت بعد $done رقم وفاضل $rest — غالبًا مفيش مساحة';
+      } else {
+        _status = 'اتنسخ $done رقم على SIM $slot'
+            '${failed > 0 ? ' · فشل $failed (رقم مش مقبول على الشريحة)' : ''}';
+      }
     });
   }
 
