@@ -160,6 +160,9 @@ jobs:
                                           } else {
                                               result.success(true)
                                           }
+                                      } catch (e: IllegalStateException) {
+                                          // الشريحة مليانة: الإدراج بيرمي IllegalStateException.
+                                          result.error("full", e.message, null)
                                       } catch (e: Throwable) {
                                           result.error("copy_error", e.message, null)
                                       }
@@ -245,6 +248,37 @@ jobs:
                   }
               }
 
+              // عدد الأسماء اللي على الشريحة بيتحسب من السجلات نفسها،
+              // مش من RECORD_COUNT بتاع النظام لأنه بيرجع أرقام غلط على أجهزة كتير.
+              private fun simRecordCounts(subId: Int): IntArray? {
+                  return try {
+                      contentResolver.query(
+                          SimPhonebookContract.SimRecords.getContentUri(
+                              subId,
+                              SimPhonebookContract.ElementaryFiles.EF_ADN,
+                          ),
+                          null,
+                          null,
+                          null,
+                          null,
+                      )?.use { recs ->
+                          val nameIdx = recs.getColumnIndex(SimPhonebookContract.SimRecords.NAME)
+                          val numIdx = recs.getColumnIndex(SimPhonebookContract.SimRecords.PHONE_NUMBER)
+                          var total = 0
+                          var filled = 0
+                          while (recs.moveToNext()) {
+                              total++
+                              val name = if (nameIdx >= 0) recs.getString(nameIdx) else null
+                              val num = if (numIdx >= 0) recs.getString(numIdx) else null
+                              if (!name.isNullOrBlank() || !num.isNullOrBlank()) filled++
+                          }
+                          intArrayOf(total, filled)
+                      }
+                  } catch (e: Throwable) {
+                      null
+                  }
+              }
+
               private fun simAdnFiles(): List<Map<String, Any?>> {
                   val out = ArrayList<Map<String, Any?>>()
                   contentResolver.query(
@@ -262,11 +296,15 @@ jobs:
                       while (cursor.moveToNext()) {
                           val ef = if (efIndex >= 0) cursor.getInt(efIndex) else -1
                           if (ef != SimPhonebookContract.ElementaryFiles.EF_ADN) continue
+                          val subId = if (subIndex >= 0) cursor.getInt(subIndex) else -1
                           val item = HashMap<String, Any?>()
-                          item["subscriptionId"] = if (subIndex >= 0) cursor.getInt(subIndex) else -1
+                          item["subscriptionId"] = subId
                           item["slot"] = if (slotIndex >= 0) cursor.getInt(slotIndex) else -1
                           item["max"] = if (maxIndex >= 0) cursor.getInt(maxIndex) else 0
-                          item["used"] = if (usedIndex >= 0) cursor.getInt(usedIndex) else 0
+                          item["reportedCount"] = if (usedIndex >= 0) cursor.getInt(usedIndex) else -1
+                          val counts = simRecordCounts(subId)
+                          item["total"] = if (counts != null) counts[0] else -1
+                          item["filled"] = if (counts != null) counts[1] else -1
                           out.add(item)
                       }
                   }
