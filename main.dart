@@ -18,7 +18,62 @@ import 'package:url_launcher/url_launcher.dart';
 const String kVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'dev');
 
 final ValueNotifier<ThemeMode> themeNotifier = ValueNotifier(ThemeMode.light);
-late SharedPreferences prefs;
+
+SharedPreferences? prefs;
+
+bool prefsBool(String key, bool fallback) {
+  try {
+    return prefs?.getBool(key) ?? fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+int prefsInt(String key, int fallback) {
+  try {
+    return prefs?.getInt(key) ?? fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+Future<void> prefsSetBool(String key, bool value) async {
+  try {
+    await prefs?.setBool(key, value);
+  } catch (_) {}
+}
+
+Future<void> prefsSetInt(String key, int value) async {
+  try {
+    await prefs?.setInt(key, value);
+  } catch (_) {}
+}
+
+/// بيكتب أي خطأ في ملف على الجهاز عشان نعرف سببه لو التطبيق قفل.
+Future<void> logError(String message, StackTrace? stack) async {
+  try {
+    final dir = await getApplicationDocumentsDirectory();
+    final file = File('${dir.path}/crash.log');
+    final stamp = DateTime.now().toIso8601String();
+    await file.writeAsString(
+      '[$stamp] version $kVersion\n$message\n${stack ?? ''}\n\n',
+      mode: FileMode.append,
+      flush: true,
+    );
+  } catch (_) {}
+}
+
+Future<String> readErrorLog() async {
+  try {
+    final dir = await getApplicationDocumentsDirectory();
+    final file = File('${dir.path}/crash.log');
+    if (!await file.exists()) return '';
+    final text = await file.readAsString();
+    return text.length > 4000 ? text.substring(text.length - 4000) : text;
+  } catch (_) {
+    return '';
+  }
+}
 
 // ---------------------------------------------------------------- ألوان
 
@@ -231,12 +286,49 @@ Future<UpdateInfo?> checkForUpdate(String current) async {
 
 // ---------------------------------------------------------------- التطبيق
 
-void main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  prefs = await SharedPreferences.getInstance();
-  themeNotifier.value =
-      (prefs.getBool('dark') ?? false) ? ThemeMode.dark : ThemeMode.light;
-  runApp(const A2RApp());
+
+  FlutterError.onError = (details) {
+    logError(details.exceptionAsString(), details.stack);
+    FlutterError.presentError(details);
+  };
+
+  WidgetsBinding.instance.platformDispatcher.onError = (error, stack) {
+    logError(error.toString(), stack);
+    return true;
+  };
+
+  ErrorWidget.builder = (details) => Material(
+        color: const Color(0xFF111827),
+        child: Directionality(
+          textDirection: TextDirection.rtl,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                'حصل خطأ في الشاشة: ${details.exceptionAsString()}',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white, fontSize: 13),
+              ),
+            ),
+          ),
+        ),
+      );
+
+  runZonedGuarded(() async {
+    try {
+      prefs = await SharedPreferences.getInstance();
+    } catch (e, s) {
+      logError('prefs: $e', s);
+    }
+    themeNotifier.value =
+        prefsBool('dark', false) ? ThemeMode.dark : ThemeMode.light;
+    runApp(const A2RApp());
+  }, (error, stack) {
+    logError(error.toString(), stack);
+    runApp(const A2RApp());
+  });
 }
 
 class A2RApp extends StatelessWidget {
@@ -298,7 +390,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _sortMode = prefs.getInt('sort') ?? 0;
+    _sortMode = prefsInt('sort', 0);
     _searchCtrl.addListener(_applyFilter);
     WidgetsBinding.instance.addPostFrameCallback((_) => _start());
   }
@@ -961,14 +1053,14 @@ class _HomePageState extends State<HomePage> {
     );
     if (which == null) return;
     setState(() => _sortMode = which);
-    await prefs.setInt('sort', which);
+    await prefsSetInt('sort', which);
     _applyFilter();
   }
 
   Future<void> _toggleDark() async {
     final dark = !_dark;
     themeNotifier.value = dark ? ThemeMode.dark : ThemeMode.light;
-    await prefs.setBool('dark', dark);
+    await prefsSetBool('dark', dark);
   }
 
   Future<void> _showMenu() async {
@@ -993,6 +1085,10 @@ class _HomePageState extends State<HomePage> {
             onPressed: () => Navigator.pop(context, 3),
             child: Text(_dark ? 'وضع نهاري' : 'وضع ليلي'),
           ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 4),
+            child: const Text('سجل الأخطاء'),
+          ),
         ],
       ),
     );
@@ -1005,7 +1101,37 @@ class _HomePageState extends State<HomePage> {
         await _deleteDuplicates();
       case 3:
         await _toggleDark();
+      case 4:
+        await _showErrorLog();
     }
+  }
+
+  Future<void> _showErrorLog() async {
+    final log = await readErrorLog();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('سجل الأخطاء'),
+        content: SingleChildScrollView(
+          child: Text(log.isEmpty ? 'مفيش أخطاء مسجلة.' : log,
+              style: const TextStyle(fontSize: 11)),
+        ),
+        actions: [
+          if (log.isNotEmpty)
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: log));
+              },
+              child: const Text('انسخ'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('تم'),
+          ),
+        ],
+      ),
+    );
   }
 
   // -------------------------------------------------------- الواجهة
