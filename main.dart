@@ -476,16 +476,20 @@ Future<SimAdnInfo> simAdnInfo() async {
 }
 
 /// بيكتب اسم ورقم على الشريحة. بيرجع true لو اتحفظ.
-Future<bool> simCopyRecord(int subscriptionId, String name, String number) async {
+/// نتيجة الكتابة على الشريحة: ok أو full (الشريحة مليانة) أو fail.
+Future<String> simCopyRecord(
+    int subscriptionId, String name, String number) async {
   try {
     final ok = await kSimChannel.invokeMethod<bool>('simCopy', {
       'subscriptionId': subscriptionId,
       'name': name,
       'number': number,
     });
-    return ok == true;
+    return ok == true ? 'ok' : 'fail';
+  } on PlatformException catch (e) {
+    return e.code == 'full' ? 'full' : 'fail';
   } catch (_) {
-    return false;
+    return 'fail';
   }
 }
 
@@ -1663,7 +1667,38 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// صف شريحة واحدة في نافذة اختيار الشريحة: الاسم والمساحة الفاضية.
+  /// عدد الأسماء اللي على الشريحة (محسوب من السجلات). null معناها مش معروف.
+  int? _simFilled(Map<String, dynamic> file) {
+    final filled = (file['filled'] as num?)?.toInt() ?? -1;
+    return filled < 0 ? null : filled;
+  }
+
+  /// سعة الشريحة اللي النظام بيقولها. صفر معناها مش معروفة.
+  int _simMax(Map<String, dynamic> file) {
+    final max = (file['max'] as num?)?.toInt() ?? 0;
+    return max < 0 ? 0 : max;
+  }
+
+  /// المساحة الفاضية. null معناها مش معروفة (فمش بنوعد برقم).
+  int? _simFree(Map<String, dynamic> file) {
+    final filled = _simFilled(file);
+    final max = _simMax(file);
+    if (filled == null || max <= 0) return null;
+    final free = max - filled;
+    return free < 0 ? 0 : free;
+  }
+
+  /// «عليها 1 من 120» — بنقول المسجل مش «فاضي»، لأن رقم النظام مش مضمون.
+  String _simSpaceLabel(Map<String, dynamic> file) {
+    final filled = _simFilled(file);
+    final max = _simMax(file);
+    if (filled == null) return max > 0 ? 'السعة $max' : 'المساحة مش معروفة';
+    if (max > 0 && filled >= max) return 'مليانة ($filled من $max)';
+    if (max > 0) return 'عليها $filled من $max';
+    return 'عليها $filled';
+  }
+
+  /// صف شريحة واحدة في نافذة اختيار الشريحة: الاسم والمساحة.
   Widget _simChoiceRow({
     required Map<String, dynamic> file,
     required bool selected,
@@ -1671,10 +1706,8 @@ class _HomePageState extends State<HomePage> {
   }) {
     final scheme = Theme.of(context).colorScheme;
     final slot = ((file['slot'] as num?)?.toInt() ?? 0) + 1;
-    final max = (file['max'] as num?)?.toInt() ?? 0;
-    final used = (file['used'] as num?)?.toInt() ?? 0;
-    final free = max > used ? max - used : 0;
-    final full = free == 0;
+    final free = _simFree(file);
+    final full = free != null && free <= 0;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Material(
@@ -1711,7 +1744,7 @@ class _HomePageState extends State<HomePage> {
                         ),
                       ),
                       Text(
-                        full ? 'مليانة ($used من $max)' : 'فاضي $free من $max',
+                        _simSpaceLabel(file),
                         style: TextStyle(fontSize: 12, color: scheme.outline),
                       ),
                     ],
@@ -1764,17 +1797,15 @@ class _HomePageState extends State<HomePage> {
       context: context,
       builder: (context) {
         var pick = info.files.indexWhere((file) {
-          final max = (file['max'] as num?)?.toInt() ?? 0;
-          final used = (file['used'] as num?)?.toInt() ?? 0;
-          return max > used;
+          final free = _simFree(file);
+          return free == null || free > 0;
         });
         if (pick < 0) pick = 0;
         return StatefulBuilder(
           builder: (context, setDialog) {
             final target = info.files[pick];
-            final max = (target['max'] as num?)?.toInt() ?? 0;
-            final used = (target['used'] as num?)?.toInt() ?? 0;
-            final free = max > used ? max - used : 0;
+            final free = _simFree(target);
+            final full = free != null && free <= 0;
             final slot = ((target['slot'] as num?)?.toInt() ?? 0) + 1;
             final scheme = Theme.of(context).colorScheme;
             return AlertDialog(
@@ -1805,12 +1836,12 @@ class _HomePageState extends State<HomePage> {
                       'هينسخ اسم ورقم بس، من غير صورة ولا أرقام زيادة.',
                       style: TextStyle(fontSize: 12.5, color: scheme.outline),
                     ),
-                    if (free > 0 && total > free)
+                    if (free != null && total > free)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text(
-                          'المساحة الفاضية أقل من $total رقم، '
-                          'فـ ${total - free} هيفشلوا.',
+                          'الفاضي على الشريحة $free بس، '
+                          'فـ ${total - free} ممكن يترفضوا.',
                           style: TextStyle(fontSize: 12.5, color: scheme.error),
                         ),
                       ),
@@ -1823,10 +1854,9 @@ class _HomePageState extends State<HomePage> {
                   child: const Text('إلغاء'),
                 ),
                 TextButton(
-                  onPressed: free > 0
-                      ? () => Navigator.pop(context, target)
-                      : null,
-                  child: Text(free > 0 ? 'انسخ' : 'مفيش مساحة'),
+                  onPressed:
+                      full ? null : () => Navigator.pop(context, target),
+                  child: Text(full ? 'الشريحة مليانة' : 'انسخ'),
                 ),
               ],
             );
@@ -1847,11 +1877,15 @@ class _HomePageState extends State<HomePage> {
     });
     var done = 0;
     var failed = 0;
+    var fullHit = false;
     for (final row in rows) {
       final name = _unnamed(row) ? '' : row.name.trim();
-      final saved = await simCopyRecord(subscriptionId, name, row.number.trim());
-      if (saved) {
+      final res = await simCopyRecord(subscriptionId, name, row.number.trim());
+      if (res == 'ok') {
         done++;
+      } else if (res == 'full') {
+        fullHit = true;
+        break;
       } else {
         failed++;
       }
@@ -1859,12 +1893,16 @@ class _HomePageState extends State<HomePage> {
       setState(() => _moveDone = done + failed);
     }
     if (!mounted) return;
+    final rest = rows.length - done - failed;
     setState(() {
       _busy = false;
       _moving = false;
       _progressLabel = 'بينقل';
-      _status = 'اتنسخ $done رقم على SIM $slot'
-          '${failed > 0 ? ' · فشل $failed (مساحة الشريحة أو رقم مش مقبول)' : ''}';
+      _status = fullHit
+          ? 'الشريحة مليانة: اتنسخ $done رقم، وفاضل $rest مكانهم مش موجود'
+              '${failed > 0 ? ' · فشل $failed' : ''}'
+          : 'اتنسخ $done رقم على SIM $slot'
+              '${failed > 0 ? ' · فشل $failed (رقم مش مقبول على الشريحة)' : ''}';
     });
   }
 
