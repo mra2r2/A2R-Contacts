@@ -1969,8 +1969,11 @@ class AddPage extends StatefulWidget {
 
 class _AddPageState extends State<AddPage> {
   final TextEditingController _input = TextEditingController();
+  final TextEditingController _nameCtrl = TextEditingController();
+  final List<TextEditingController> _phones = [TextEditingController()];
   List<Account> _accounts = [];
   Account? _account;
+  bool _bulk = false;
   bool _twoLineMode = false;
   bool _busy = false;
   String _status = '';
@@ -1986,6 +1989,10 @@ class _AddPageState extends State<AddPage> {
   @override
   void dispose() {
     _input.dispose();
+    _nameCtrl.dispose();
+    for (final controller in _phones) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
@@ -2007,6 +2014,72 @@ class _AddPageState extends State<AddPage> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _status = 'حصل خطأ في قراءة الحسابات: $e');
+    }
+  }
+
+  void _addPhoneField() {
+    setState(() => _phones.add(TextEditingController()));
+  }
+
+  void _removePhoneField(int index) {
+    if (_phones.length <= 1) return;
+    final removed = _phones.removeAt(index);
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) => removed.dispose());
+  }
+
+  Future<void> _saveOne() async {
+    if (_busy) return;
+    if (_account == null) {
+      setState(() => _status = 'مفيش حساب ينفع نضيف عليه.');
+      return;
+    }
+    final name = _nameCtrl.text.trim();
+    final numbers = _phones
+        .map((c) => c.text.trim())
+        .where((n) => n.isNotEmpty)
+        .toList();
+    if (name.isEmpty && numbers.isEmpty) {
+      setState(() => _status = 'اكتب الاسم أو الرقم الأول.');
+      return;
+    }
+    final title = name.isEmpty ? numbers.first : name;
+    setState(() {
+      _busy = true;
+      _status = 'بيحفظ...';
+    });
+    try {
+      await FlutterContacts.create(
+        Contact(
+          name: Name(first: title),
+          phones: [for (final number in numbers) Phone(number: number)],
+        ),
+        account: _account,
+      );
+      if (!mounted) return;
+      final extras = <TextEditingController>[];
+      setState(() {
+        _busy = false;
+        _status = 'اتحفظ $title على ${accountLabelOf(_account!.type, _account!.name)}';
+        _nameCtrl.clear();
+        for (final controller in _phones) {
+          controller.clear();
+        }
+        while (_phones.length > 1) {
+          extras.add(_phones.removeLast());
+        }
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final controller in extras) {
+          controller.dispose();
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _status = 'مش عارف يحفظ: $e';
+      });
     }
   }
 
@@ -2133,6 +2206,20 @@ class _AddPageState extends State<AddPage> {
     );
   }
 
+  InputDecoration _fieldDecoration(String hint, bool dark) {
+    return InputDecoration(
+      hintText: hint,
+      filled: true,
+      fillColor: dark ? kDarkField : kField,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide.none,
+      ),
+      isDense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final dark = themeNotifier.value == ThemeMode.dark;
@@ -2167,38 +2254,95 @@ class _AddPageState extends State<AddPage> {
           const SizedBox(height: 14),
           Row(
             children: [
-              _modeTab('اسم, رقم في سطر', !_twoLineMode,
-                  () => setState(() => _twoLineMode = false)),
-              _modeTab('اسم في سطر ورقم بعده', _twoLineMode,
-                  () => setState(() => _twoLineMode = true)),
+              _modeTab('جهة واحدة', !_bulk,
+                  () => setState(() => _bulk = false)),
+              _modeTab('لصق قائمة', _bulk, () => setState(() => _bulk = true)),
             ],
           ),
-          const SizedBox(height: 6),
-          TextField(
-            controller: _input,
-            maxLines: 8,
-            minLines: 6,
-            decoration: InputDecoration(
-              hintText: _twoLineMode
-                  ? 'محمد احمد\n01022263850\nسارة علي\n01234567890'
-                  : 'محمد احمد, 01022263850',
-              filled: true,
-              fillColor: dark ? kDarkField : kField,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
-                borderSide: BorderSide.none,
+          const SizedBox(height: 10),
+          if (!_bulk) ...[
+            TextField(
+              controller: _nameCtrl,
+              textInputAction: TextInputAction.next,
+              decoration: _fieldDecoration('الاسم', dark),
+              style: const TextStyle(fontSize: 14),
+            ),
+            const SizedBox(height: 10),
+            for (var i = 0; i < _phones.length; i++) ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _phones[i],
+                      keyboardType: TextInputType.phone,
+                      textInputAction: TextInputAction.next,
+                      decoration: _fieldDecoration('الرقم', dark),
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                  ),
+                  if (_phones.length > 1)
+                    IconButton(
+                      onPressed: () => _removePhoneField(i),
+                      icon: const Icon(Icons.close, size: 18),
+                      color: kMuted,
+                      tooltip: 'شيل الرقم',
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+            ],
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: _busy ? null : _addPhoneField,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('رقم تاني'),
               ),
             ),
-            style: const TextStyle(fontSize: 14),
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: _busy ? null : _add,
-              child: const Text('إضافة الكل'),
+            const SizedBox(height: 4),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: _busy ? null : _saveOne,
+                child: const Text('حفظ'),
+              ),
             ),
-          ),
+          ] else ...[
+            Row(
+              children: [
+                _modeTab('اسم, رقم في سطر', !_twoLineMode,
+                    () => setState(() => _twoLineMode = false)),
+                _modeTab('اسم في سطر ورقم بعده', _twoLineMode,
+                    () => setState(() => _twoLineMode = true)),
+              ],
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _input,
+              maxLines: 8,
+              minLines: 6,
+              decoration: InputDecoration(
+                hintText: _twoLineMode
+                    ? 'محمد احمد\n01022263850\nسارة علي\n01234567890'
+                    : 'محمد احمد, 01022263850',
+                filled: true,
+                fillColor: dark ? kDarkField : kField,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+              style: const TextStyle(fontSize: 14),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: _busy ? null : _add,
+                child: const Text('إضافة الكل'),
+              ),
+            ),
+          ],
           if (_busy) ...[
             const SizedBox(height: 10),
             LinearProgressIndicator(
