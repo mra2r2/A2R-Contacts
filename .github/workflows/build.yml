@@ -172,6 +172,11 @@ jobs:
                                   val number = call.argument<String>("number") ?: ""
                                   bg(result) { simCopy(subId, name, number) }
                               }
+                              "simFit" -> {
+                                  val subId = call.argument<Int>("subscriptionId") ?: -1
+                                  val names = (call.argument<List<Any?>>("names") ?: emptyList()).map { it?.toString() ?: "" }
+                                  bg(result) { simFit(subId, names) }
+                              }
                               "simDelete" -> {
                                   val subId = call.argument<Int>("subscriptionId") ?: -1
                                   val record = call.argument<Int>("record") ?: -1
@@ -201,7 +206,8 @@ jobs:
                                   val name = call.argument<String>("name")
                                   val move = call.argument<Boolean>("move") ?: false
                                   val newestOnly = call.argument<Boolean>("newestOnly") ?: false
-                                  bg(result) { copyContact(id, type, name, move, newestOnly) }
+                                  val newName = call.argument<String>("newName")?.trim()?.ifEmpty { null }
+                                  bg(result) { copyContact(id, type, name, move, newestOnly, newName) }
                               }
                               "deletePhone" -> {
                                   val id = (call.argument<Any>("contactId")?.toString() ?: "").toLongOrNull() ?: -1L
@@ -515,6 +521,29 @@ jobs:
                       }
                   }
                   return if (hasNonAscii(name)) name.length * 2 + 1 else name.length
+              }
+
+              // تقدير الاسم بعد ما يتقص على قد الشريحة (للمعاينة بس؛ الشريحة هي اللي بتقرر وقت الكتابة).
+              private fun simFit(subId: Int, names: List<String>): Map<String, Any?> {
+                  val ef = efInfo(subId)
+                  val exact = ef != null && ef.nameMax > 0
+                  // من غير معلومة من الشريحة (أندرويد أقدم من 12): تقدير شائع 14 بايت.
+                  val max = if (exact) ef!!.nameMax else 14
+                  val fitted = names.map { fitName(it.trim(), max) }
+                  return mapOf("ok" to true, "exact" to exact, "nameMax" to max, "fitted" to fitted)
+              }
+
+              private fun fitName(name: String, max: Int): String {
+                  if (name.isEmpty() || encodedLength(name) <= max) return name
+                  val count = name.codePointCount(0, name.length)
+                  var lo = 0
+                  var hi = count
+                  while (lo < hi) {
+                      val mid = (lo + hi + 1) / 2
+                      val cand = name.substring(0, name.offsetByCodePoints(0, mid)).trimEnd()
+                      if (encodedLength(cand) <= max) lo = mid else hi = mid - 1
+                  }
+                  return name.substring(0, name.offsetByCodePoints(0, lo)).trimEnd()
               }
 
               private fun dropLastChar(s: String): String {
@@ -853,6 +882,13 @@ jobs:
 
               private class Row(val mime: String, val values: ContentValues, val key: String, val hasBlob: Boolean)
 
+              private fun nameRow(name: String): Row {
+                  val cv = ContentValues()
+                  cv.put(Data.MIMETYPE, CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                  cv.put(CommonDataKinds.StructuredName.DISPLAY_NAME, name)
+                  return Row(CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE, cv, "name|$name", false)
+              }
+
               private fun readRows(rawIds: List<Long>): List<Row> {
                   if (rawIds.isEmpty()) return emptyList()
                   val out = ArrayList<Row>()
@@ -883,6 +919,8 @@ jobs:
                               }
                           }
                           if (mime == CommonDataKinds.Photo.CONTENT_ITEM_TYPE && !blob) continue
+                          // fix3: رقم ملف الصورة (data14) خاص بالجهة القديمة؛ نسخه للجهة الجديدة بيبوظ الصورة.
+                          if (mime == CommonDataKinds.Photo.CONTENT_ITEM_TYPE) cv.remove(CommonDataKinds.Photo.PHOTO_FILE_ID)
                           out.add(Row(mime, cv, rowKey(mime, cv.getAsString("data1")), blob))
                       }
                   }
@@ -925,6 +963,7 @@ jobs:
                   targetNameIn: String?,
                   move: Boolean,
                   newestOnly: Boolean = false,
+                  newName: String? = null,
               ): Map<String, Any?> {
                   if (contactId < 0) return res(false, "not_found", "رقم الجهة مش صحيح")
                   val targetType = targetTypeIn?.ifEmpty { null }
@@ -976,7 +1015,7 @@ jobs:
                           CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE -> {
                               if (haveName) continue
                               haveName = true
-                              rows.add(r)
+                              rows.add(if (newName != null) nameRow(newName) else r)
                           }
                           CommonDataKinds.Photo.CONTENT_ITEM_TYPE -> {
                               if (havePhoto) continue
@@ -989,6 +1028,11 @@ jobs:
                               rows.add(r)
                           }
                       }
+                  }
+                  // «بالإنجليزي»: النسخة الجديدة بس تاخد الاسم ده، والأصل زي ما هو.
+                  if (newName != null && !haveName) {
+                      haveName = true
+                      rows.add(nameRow(newName))
                   }
                   val phonesWanted = rows.count { it.mime == CommonDataKinds.Phone.CONTENT_ITEM_TYPE }
 
