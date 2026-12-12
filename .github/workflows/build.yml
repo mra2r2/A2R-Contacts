@@ -202,6 +202,10 @@ jobs:
                               "rawAccounts" -> bg(result) { rawAccounts() }
                               "accountsReport" -> bg(result) { accountsReport() }
                               "allRaws" -> bg(result) { allRaws() }
+                              "openContact" -> {
+                                  val id = (call.argument<Any>("contactId")?.toString() ?: "").toLongOrNull() ?: -1L
+                                  result.success(id > 0 && openContact(id))
+                              }
                               "deleteContacts" -> {
                                   val ids = (call.argument<List<Any?>>("ids") ?: emptyList())
                                       .mapNotNull { it?.toString()?.toLongOrNull() }
@@ -546,6 +550,16 @@ jobs:
                           message = if (message.isEmpty()) err(e) else "$message | ${err(e)}"
                       }
                   }
+                  // fix5: vivo (أندرويد 16) مش بيدّي أسماء الـ USIM لا بالطريقة الجديدة ولا القديمة، بس الموبايل
+                  // عامل منها نسخة في حساب «USIM Account» اسمه USIM<subId>. نستخدم النسخة دي كقائمة الشريحة.
+                  try {
+                      val mirror = mirrorRecords(subId)
+                      if (mirror.isNotEmpty()) {
+                          return mapOf("ok" to true, "via" to "mirror", "message" to message, "records" to mirror)
+                      }
+                  } catch (e: Throwable) {
+                      message = if (message.isEmpty()) err(e) else "$message | ${err(e)}"
+                  }
                   if (readOk) return mapOf("ok" to true, "via" to "empty", "message" to message, "records" to records)
                   return mapOf("ok" to false, "code" to "read_failed", "message" to message, "records" to records)
               }
@@ -687,7 +701,7 @@ jobs:
                               SimRecordsFull(after.recordCount, after.maxRecords)
                           } else null
                       }
-                      return writeWithRetry(original, number, ef?.nameMax ?: 0, { encodedLength(it) }) { name ->
+                      val viaRecords = writeWithRetry(original, number, ef?.nameMax ?: 0, { encodedLength(it) }) { name ->
                           val values = ContentValues().apply {
                               put(SimPhonebookContract.SimRecords.NAME, name)
                               put(SimPhonebookContract.SimRecords.PHONE_NUMBER, number)
@@ -708,7 +722,21 @@ jobs:
                               else SimTry(false, false, "rejected", err(e))
                           }
                       }
+                      if (viaRecords["ok"] == true || viaRecords["code"] == "full" || viaRecords["code"] == "permission") {
+                          return viaRecords + mapOf("route" to "sim_records")
+                      }
+                      // fix5: الطريقة الجديدة رفضت (بيحصل على vivo مع USIM) — نجرب الطريقة القديمة قبل ما نقول فشل.
+                      val legacy = legacyCopy(original, number, subId)
+                      if (legacy["ok"] == true) return legacy + mapOf("route" to "icc")
+                      return viaRecords + mapOf(
+                          "route" to "none",
+                          "message" to "${viaRecords["message"] ?: ""} · الطريقة القديمة: ${legacy["message"] ?: ""}",
+                      )
                   }
+                  return legacyCopy(original, number, subId) + mapOf("route" to "icc")
+              }
+
+              private fun legacyCopy(original: String, number: String, subId: Int): Map<String, Any?> {
                   // أندرويد 11 وأقدم: content://icc/adn — من غير أي حد ثابت للاسم، الشريحة هي اللي بتقرر.
                   return writeWithRetry(original, number, 0, { it.length }) { name ->
                       var last = SimTry(false, false, "rejected", "مفيش طريقة كتابة على الشريحة")
@@ -734,7 +762,28 @@ jobs:
 
               private fun q(s: String) = s.replace("'", "")
 
+              // fix5: المسح بيجرب الشريحة نفسها الأول، ولو مقبلتش بيمسح نسخة الموبايل للشريحة (USIM Account)
+              // ويتأكد إنها مرجعتش. كل خطوة بتتسجل، وآخر طريقة نجحت/فشلت بتظهر في التقرير.
+              private val lastDeleteRoute = HashMap<Int, String>()
+
               private fun simDelete(subId: Int, record: Int, name: String, number: String): Map<String, Any?> {
+                  val steps = ArrayList<String>()
+                  val direct = try { simDeleteDirect(subId, record, name, number) } catch (e: Throwable) { res(false, "error", err(e)) }
+                  steps.add("sim:${direct["code"]}")
+                  if (direct["ok"] == true) {
+                      lastDeleteRoute[subId] = "الشريحة نفسها"
+                      return direct + mapOf("route" to "sim", "steps" to steps)
+                  }
+                  val m = try { deleteMirror(subId, name, number, steps) } catch (e: Throwable) {
+                      steps.add("mirror:${err(e)}"); null
+                  }
+                  if (m != null) return m
+                  lastDeleteRoute[subId] = "فشل (${steps.joinToString(" → ")})"
+                  return res(false, "rejected", (direct["message"] as? String ?: "").ifEmpty { "الشريحة مسحتش السطر" },
+                      mapOf("route" to "none", "steps" to steps))
+              }
+
+              private fun simDeleteDirect(subId: Int, record: Int, name: String, number: String): Map<String, Any?> {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && record > 0) {
                       return try {
                           val n = contentResolver.delete(
@@ -774,6 +823,21 @@ jobs:
               }
 
               private fun simUpdate(
+                  subId: Int,
+                  record: Int,
+                  name: String,
+                  number: String,
+                  newName: String,
+                  newNumber: String,
+              ): Map<String, Any?> {
+                  val direct = try { simUpdateDirect(subId, record, name, number, newName, newNumber) } catch (e: Throwable) { res(false, "error", err(e)) }
+                  if (direct["ok"] == true || direct["code"] == "invalid_number") return direct
+                  // fix5: الشريحة مقبلتش التعديل — نعدّل نسخة الموبايل للشريحة (vivo بيكتبها هو على الشريحة).
+                  val m = try { updateMirror(subId, name, number, newName, newNumber) } catch (e: Throwable) { null }
+                  return m ?: direct
+              }
+
+              private fun simUpdateDirect(
                   subId: Int,
                   record: Int,
                   name: String,
@@ -1307,10 +1371,46 @@ jobs:
                           if (c.getLong(0) !in contactsWithRaw) orphan++
                       }
                   }
+                  val simsNow = try { simList() } catch (_: Throwable) { emptyList() }
                   val accounts = groups.map { (key, g) ->
                       val l = labels[key]!!
+                      // fix5: حساب الشريحة اتربط بأنهي شريحة.
+                      val mapped = if (isSimAccountType(l.first)) {
+                          val sub = simSubForAccount(l.second, simsNow)
+                          val slot = simsNow.firstOrNull { (it["subscriptionId"] as? Int) == sub }?.get("slot") as? Int
+                          if (sub == null) "—" else "SIM ${(slot ?: -1) + 1} (sub=$sub)"
+                      } else null
                       mapOf("type" to l.first, "name" to l.second, "dataSet" to l.third,
-                          "count" to g[0], "withPhones" to g[1], "deleted" to g[2])
+                          "count" to g[0], "withPhones" to g[1], "deleted" to g[2], "mappedTo" to mapped)
+                  }
+                  // fix5: الجهات الظاهرة من غير نسخ: ليها سطور بيانات؟ وبتشاور على نسخ موجودة ولا لأ؟ (أعداد بس)
+                  val orphanInfo = HashMap<String, Any?>()
+                  try {
+                      val orphanIds = ArrayList<Long>()
+                      contentResolver.query(ContactsContract.Contacts.CONTENT_URI, arrayOf(ContactsContract.Contacts._ID), null, null, null)?.use { c ->
+                          while (c.moveToNext()) if (c.getLong(0) !in contactsWithRaw) orphanIds.add(c.getLong(0))
+                      }
+                      var dataRows = 0
+                      var phoneRows = 0
+                      val rawRefs = HashSet<Long>()
+                      for (chunk in orphanIds.chunked(300)) {
+                          contentResolver.query(Data.CONTENT_URI, arrayOf(Data.RAW_CONTACT_ID, Data.MIMETYPE),
+                              "${Data.CONTACT_ID} IN (${chunk.joinToString(",")})", null, null)?.use { c ->
+                              while (c.moveToNext()) {
+                                  dataRows++
+                                  rawRefs.add(c.getLong(0))
+                                  if (c.getString(1) == CommonDataKinds.Phone.CONTENT_ITEM_TYPE) phoneRows++
+                              }
+                          }
+                      }
+                      orphanInfo["dataRows"] = dataRows
+                      orphanInfo["phoneRows"] = phoneRows
+                      orphanInfo["rawRefs"] = rawRefs.size
+                      orphanInfo["rawRefsKnown"] = rawRefs.count { it in rawToKey.keys }
+                      val cols = contentResolver.query(ContactsContract.Contacts.CONTENT_URI, null, null, null, null)?.use { it.columnNames.toList() } ?: emptyList()
+                      orphanInfo["simCols"] = cols.filter { c -> val l = c.lowercase(); l.contains("sim") || l.contains("indicate") || l.contains("account") || l.contains("vivo") || l.contains("bbk") }
+                  } catch (e: Throwable) {
+                      orphanInfo["error"] = err(e)
                   }
                   val sims = ArrayList<Map<String, Any?>>()
                   try {
@@ -1327,13 +1427,14 @@ jobs:
                               "nameMax" to (ef?.nameMax ?: -1),
                               "readOk" to r["ok"], "via" to r["via"], "message" to r["message"],
                               "records" to ((r["records"] as? List<*>)?.size ?: 0),
+                              "deleteRoute" to (lastDeleteRoute[sub] ?: "لسه متجربش"),
                           ))
                       }
                   } catch (e: Throwable) {
                       sims.add(mapOf("error" to err(e)))
                   }
                   return mapOf("ok" to true, "accounts" to accounts, "contacts" to visible,
-                      "orphans" to orphan, "sims" to sims, "sdk" to Build.VERSION.SDK_INT,
+                      "orphans" to orphan, "orphanInfo" to orphanInfo, "sims" to sims, "sdk" to Build.VERSION.SDK_INT,
                       "maker" to Build.MANUFACTURER)
               }
 
@@ -1396,6 +1497,11 @@ jobs:
                   for (id in ids) {
                       try {
                           contentResolver.delete(RawContacts.CONTENT_URI, "${RawContacts.CONTACT_ID}=?", arrayOf(id.toString()))
+                      } catch (_: Throwable) {
+                      }
+                      // fix5: على vivo في جهات ظاهرة من غير نسخ نقدر نشوفها — نجرب نمسح الجهة نفسها برضو.
+                      try {
+                          contentResolver.delete(ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, id), null, null)
                       } catch (_: Throwable) {
                       }
                       val types = ArrayList<String>()
@@ -1675,6 +1781,195 @@ jobs:
               }
 
               // ------------------------------------------------------------ التحديث
+
+              // ------------------------------------------------------------ fix5: نسخة الموبايل للشريحة
+
+              private fun firstNumberIn(s: String): Int? = Regex("[0-9]+").find(s)?.value?.toIntOrNull()
+
+              /** fix5: حساب الشريحة (USIM Account / SIM Account …) تبع أنهي subscriptionId.
+               *  vivo بيسميه USIM<subId> (USIM2 = sub 2 حتى لو هي SIM 1)، فبنطابق الرقم مع subId الأول،
+               *  وبعدين مع رقم الخانة (slot+1)، وبعدين مع اسم الشبكة/الشريحة، ولو شريحة واحدة يبقى هي. */
+              private fun simSubForAccount(accName: String, sims: List<Map<String, Any?>>): Int? {
+                  val lower = accName.trim().lowercase()
+                  if (lower.contains("sdn") || lower.contains("fdn")) return null
+                  val n = firstNumberIn(accName)
+                  if (n != null) {
+                      sims.firstOrNull { (it["subscriptionId"] as? Int) == n }?.let { return it["subscriptionId"] as? Int }
+                      sims.firstOrNull { ((it["slot"] as? Int) ?: -9) + 1 == n }?.let { return it["subscriptionId"] as? Int }
+                  }
+                  if (lower.isNotEmpty()) {
+                      for (it in sims) {
+                          val d = (it["displayName"] as? String ?: "").trim().lowercase()
+                          val c = (it["carrierName"] as? String ?: "").trim().lowercase()
+                          if ((d.isNotEmpty() && d == lower) || (c.isNotEmpty() && c == lower)) return it["subscriptionId"] as? Int
+                      }
+                  }
+                  if (sims.size == 1) return sims[0]["subscriptionId"] as? Int
+                  return null
+              }
+
+              private class MirrorRaw(val rawId: Long, val contactId: Long, val type: String, val accName: String,
+                                      val name: String, val phones: List<String>)
+
+              private fun mirrorRaws(subId: Int): List<MirrorRaw> {
+                  val sims = try { simList() } catch (_: Throwable) { emptyList() }
+                  val base = ArrayList<Array<Any>>()
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts._ID, RawContacts.CONTACT_ID, RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+                      "${RawContacts.DELETED}=0", null, null,
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val type = c.getString(2) ?: ""
+                          if (!isSimAccountType(type)) continue
+                          val acc = c.getString(3) ?: ""
+                          if (simSubForAccount(acc, sims) != subId) continue
+                          base.add(arrayOf(c.getLong(0), c.getLong(1), type, acc))
+                      }
+                  }
+                  if (base.isEmpty()) return emptyList()
+                  val names = HashMap<Long, String>()
+                  val phones = HashMap<Long, ArrayList<String>>()
+                  for (chunk in base.map { it[0] as Long }.chunked(400)) {
+                      contentResolver.query(
+                          Data.CONTENT_URI,
+                          arrayOf(Data.RAW_CONTACT_ID, Data.MIMETYPE, "data1"),
+                          "${Data.RAW_CONTACT_ID} IN (${chunk.joinToString(",")}) AND ${Data.MIMETYPE} IN (?,?)",
+                          arrayOf(CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE, CommonDataKinds.Phone.CONTENT_ITEM_TYPE),
+                          null,
+                      )?.use { c ->
+                          while (c.moveToNext()) {
+                              val id = c.getLong(0)
+                              val v = c.getString(2) ?: continue
+                              if (c.getString(1) == CommonDataKinds.Phone.CONTENT_ITEM_TYPE) phones.getOrPut(id) { ArrayList() }.add(v)
+                              else if (v.isNotBlank()) names[id] = v.trim()
+                          }
+                      }
+                  }
+                  return base.map {
+                      val id = it[0] as Long
+                      MirrorRaw(id, it[1] as Long, it[2] as String, it[3] as String, names[id] ?: "", phones[id] ?: emptyList())
+                  }
+              }
+
+              private fun mirrorRecords(subId: Int): List<Map<String, Any?>> = mirrorRaws(subId).mapNotNull {
+                  if (it.name.isEmpty() && it.phones.isEmpty()) null
+                  else mapOf(
+                      "record" to -1,
+                      "name" to it.name,
+                      "number" to (it.phones.firstOrNull() ?: ""),
+                      "rawId" to it.rawId.toString(),
+                      "contactId" to it.contactId.toString(),
+                  )
+              }
+
+              private fun findMirror(subId: Int, name: String, number: String): MirrorRaw? {
+                  val key = digitsKey(number)
+                  val nm = name.trim()
+                  if (key.isEmpty() && nm.isEmpty()) return null
+                  val all = mirrorRaws(subId)
+                  return all.firstOrNull { r -> (key.isEmpty() || r.phones.any { digitsKey(it) == key }) && (nm.isEmpty() || r.name == nm) }
+                      ?: all.firstOrNull { r -> key.isNotEmpty() && r.phones.any { digitsKey(it) == key } }
+              }
+
+              private fun rawAlive(id: Long): Boolean {
+                  var alive = false
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI, arrayOf(RawContacts._ID),
+                      "${RawContacts._ID}=? AND ${RawContacts.DELETED}=0", arrayOf(id.toString()), null,
+                  )?.use { c -> alive = c.count > 0 }
+                  return alive
+              }
+
+              private fun sleepQuiet(ms: Long) = try { Thread.sleep(ms) } catch (_: Throwable) { }
+
+              /** fix5: يمسح نسخة الموبايل للشريحة: عادي الأول، ولو فضلت بصلاحية «sync adapter» كآخر حل،
+               *  وبعد كل خطوة يستنى شوية ويتأكد إنها اتشالت ومرجعتش بنفس الاسم والرقم. */
+              private fun deleteMirror(subId: Int, name: String, number: String, steps: ArrayList<String>): Map<String, Any?>? {
+                  val m = findMirror(subId, name, number) ?: run { steps.add("mirror:not_found"); return null }
+                  val extra = mapOf("contactId" to m.contactId.toString())
+                  val mKey = digitsKey(m.phones.firstOrNull() ?: number)
+                  fun sameCount(): Int = mirrorRaws(subId).count { r -> r.name == m.name && (mKey.isEmpty() || r.phones.any { digitsKey(it) == mKey }) }
+                  val before = sameCount()
+                  // رجعت = عدد النسخ بنفس الاسم والرقم مقلّش (لو في نسختين متطابقتين على الشريحة، واحدة بس اللي تتشال).
+                  fun cameBack(): Boolean = sameCount() >= before
+                  // 1) عادي
+                  try {
+                      val n = contentResolver.delete(ContentUris.withAppendedId(RawContacts.CONTENT_URI, m.rawId), null, null)
+                      steps.add("raw:$n")
+                  } catch (e: Throwable) {
+                      steps.add("raw:${e.javaClass.simpleName}")
+                  }
+                  sleepQuiet(1200)
+                  if (!rawAlive(m.rawId) && !cameBack()) {
+                      lastDeleteRoute[subId] = "نسخة الموبايل (عادي)"
+                      return res(true, "ok", "", extra + mapOf("route" to "mirror", "steps" to steps))
+                  }
+                  // 2) آخر حل: كأننا مزامنة الحساب نفسه
+                  try {
+                      val uri = ContentUris.withAppendedId(RawContacts.CONTENT_URI, m.rawId).buildUpon()
+                          .appendQueryParameter(ContactsContract.CALLER_IS_SYNCADAPTER, "true")
+                          .appendQueryParameter(RawContacts.ACCOUNT_NAME, m.accName)
+                          .appendQueryParameter(RawContacts.ACCOUNT_TYPE, m.type)
+                          .build()
+                      val n = contentResolver.delete(uri, null, null)
+                      steps.add("sync:$n")
+                  } catch (e: Throwable) {
+                      steps.add("sync:${e.javaClass.simpleName}")
+                  }
+                  sleepQuiet(2500)
+                  if (!rawAlive(m.rawId) && !cameBack()) {
+                      lastDeleteRoute[subId] = "نسخة الموبايل (sync) — ممكن ترجع لو الشريحة لسه فيها"
+                      return res(true, "ok", "", extra + mapOf("route" to "mirror_sync", "steps" to steps))
+                  }
+                  steps.add(if (rawAlive(m.rawId)) "still_there" else "came_back")
+                  lastDeleteRoute[subId] = "فشل (${steps.joinToString(" → ")})"
+                  return res(false, "manual", "الموبايل مش بيسمح تتمسح غير من تطبيق الأسماء بتاعه",
+                      extra + mapOf("route" to "none", "steps" to steps))
+              }
+
+              /** fix5: تعديل نسخة الموبايل للشريحة (الاسم والرقم) لما الشريحة نفسها متتقريش. */
+              private fun updateMirror(subId: Int, name: String, number: String, newName: String, newNumber: String): Map<String, Any?>? {
+                  val m = findMirror(subId, name, number) ?: return null
+                  val cleaned = cleanNumber(newNumber)
+                  val wanted = newName.trim().ifEmpty { cleaned }
+                  val ops = ArrayList<ContentProviderOperation>()
+                  ops.add(ContentProviderOperation.newUpdate(Data.CONTENT_URI)
+                      .withSelection("${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?",
+                          arrayOf(m.rawId.toString(), CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE))
+                      .withValue(CommonDataKinds.StructuredName.DISPLAY_NAME, wanted)
+                      .withValue(CommonDataKinds.StructuredName.GIVEN_NAME, wanted)
+                      .withValue(CommonDataKinds.StructuredName.FAMILY_NAME, null)
+                      .withValue(CommonDataKinds.StructuredName.MIDDLE_NAME, null)
+                      .build())
+                  val old = m.phones.firstOrNull()
+                  if (old != null && cleaned.isNotEmpty()) {
+                      ops.add(ContentProviderOperation.newUpdate(Data.CONTENT_URI)
+                          .withSelection("${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=? AND data1=?",
+                              arrayOf(m.rawId.toString(), CommonDataKinds.Phone.CONTENT_ITEM_TYPE, old))
+                          .withValue(CommonDataKinds.Phone.NUMBER, cleaned)
+                          .build())
+                  }
+                  return try {
+                      contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                      sleepQuiet(1200)
+                      val after = findMirror(subId, wanted, cleaned)
+                      if (after != null) res(true, "ok", "", mapOf("name" to wanted, "number" to cleaned, "shortened" to false, "route" to "mirror"))
+                      else res(false, "rejected", "الموبايل مقبلش التعديل على نسخة الشريحة", mapOf("contactId" to m.contactId.toString()))
+                  } catch (e: Throwable) {
+                      res(false, "rejected", err(e), mapOf("contactId" to m.contactId.toString()))
+                  }
+              }
+
+              /** fix5: يفتح الجهة في تطبيق الأسماء بتاع الموبايل (للحالات اللي الموبايل مش بيسمح فيها بالمسح من برّه). */
+              private fun openContact(contactId: Long): Boolean = try {
+                  val i = Intent(Intent.ACTION_VIEW, ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId))
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivity(i)
+                  true
+              } catch (_: Throwable) {
+                  false
+              }
 
               private fun certSet(info: PackageInfo?): Set<String> {
                   if (info == null) return emptySet()
