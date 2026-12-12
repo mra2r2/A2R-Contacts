@@ -189,7 +189,11 @@ bool isAppAccountType(String type) {
   return hints.any(t.contains);
 }
 
-bool isSimType(String type) => type.toLowerCase().contains('sim');
+bool isSimType(String type) {
+  // fix4: sim/usim/csim + icc + ruim (vivo/سامسونج/شاومي/أوبو بيسموها بأشكال مختلفة).
+  final t = type.toLowerCase();
+  return t.contains('sim') || t.contains('icc') || t.contains('ruim');
+}
 
 bool isExchangeType(String type) {
   final t = type.toLowerCase();
@@ -241,7 +245,7 @@ String placesLabelOf(List<(String, String)> accounts) {
     final t = type.toLowerCase();
     final label = t == 'com.google'
         ? 'Google'
-        : (t.contains('sim') ? simLabel(name) : accountLabelOf(type, name));
+        : (isSimType(t) ? simLabel(name) : accountLabelOf(type, name));
     if (!labels.contains(label)) labels.add(label);
   }
   return labels.join(' + ');
@@ -285,7 +289,8 @@ int simRowRecord(String id) {
 }
 
 String? duplicateKey(String number) {
-  final digits = number.replaceAll(RegExp(r'[^0-9]'), '');
+  // fix4: الأرقام العربي (٠١٠…) تتحول الأول، عشان «٠١٠…» و«010…» و«+20 10…» يبقوا رقم واحد.
+  final digits = normalizeDigits(number).replaceAll(RegExp(r'[^0-9]'), '');
   if (digits.length < 7) return null;
   var normalized = digits;
   if (normalized.startsWith('00')) normalized = normalized.substring(2);
@@ -294,6 +299,34 @@ String? duplicateKey(String number) {
     normalized = '0${normalized.substring(2)}';
   }
   return normalized;
+}
+
+/// fix4: مفتاح للاسم: أرقام إنجليزي، أ/إ/آ = ا، ة = ه، ى = ي، من غير مسافات زيادة.
+String nameKey(String name) {
+  var t = normalizeDigits(name).trim().toLowerCase();
+  t = t
+      .replaceAll(RegExp('[أإآ]'), 'ا')
+      .replaceAll('ة', 'ه')
+      .replaceAll('ى', 'ي')
+      .replaceAll(RegExp(r'\s+'), ' ');
+  return t;
+}
+
+/// fix4: سطر جاي من نسخة النظام للشريحة (مش من الشريحة نفسها) ولازم يتشال لما الشريحة اتقرت مباشرة.
+bool isSimMirrorRow(CRow r, Set<String> directLabels, Set<String> simNames,
+    {bool allDirect = false}) {
+  if (r.accountType == kSimRowType) return false;
+  if (isSimType(r.accountType)) {
+    final n = r.accountName.toLowerCase();
+    if (n.contains('sdn') || n.contains('fdn')) return false;
+    return allDirect || directLabels.contains(r.accountLabel);
+  }
+  // نسخة من غير أي حساب نقدر نشوفه ومن غير رقم، واسمها هو بالظبط اسم على الشريحة.
+  if (r.number.trim().isEmpty && r.places.isEmpty && isLocalType(r.accountType)) {
+    final k = nameKey(r.name);
+    return k.isNotEmpty && simNames.contains(k);
+  }
+  return false;
 }
 
 /// نسخة واحدة في مراجعة المكرر: جهة على حساب واحد (RawContact) أو سطر على الشريحة.
@@ -586,6 +619,7 @@ bool _isNewer(String latest, String current) {
 
 class SimInfo {
   final int slot;
+  final int subId;
   final String displayName;
   final String carrier;
   final String? iccId;
@@ -593,6 +627,7 @@ class SimInfo {
 
   const SimInfo({
     required this.slot,
+    this.subId = -1,
     this.displayName = '',
     this.carrier = '',
     this.iccId,
@@ -956,6 +991,7 @@ Future<List<SimInfo>> loadSims() async {
       final icc = _clean(item['iccId']);
       sims.add(SimInfo(
         slot: (item['slot'] as num?)?.toInt() ?? sims.length,
+        subId: (item['subscriptionId'] as num?)?.toInt() ?? -1,
         displayName: _clean(item['displayName']),
         carrier: _clean(item['carrierName']),
         iccId: icc.isEmpty ? null : icc,
@@ -1133,6 +1169,10 @@ class _HomePageState extends State<HomePage> {
   bool _simNeedsPermission = false;
   bool _phoneAsked = false;
   List<CRow>? _simRows;
+  // fix4: اسم الشريحة زي ما بيظهر ← subscriptionId، عشان نمسح نسخ الشريحة عن طريق الشريحة.
+  final Map<String, int> _simSubByLabel = {};
+  // fix4: آخر قراية لكل شريحة (للتقرير).
+  final List<String> _simReadNotes = [];
   bool _simDirty = true;
   bool _simDirectOk = false;
   List<Map<String, dynamic>> _undoPlan = [];
@@ -1513,16 +1553,19 @@ class _HomePageState extends State<HomePage> {
       _simNeedsPermission = _sims.isEmpty;
       if (_simDirty || _simRows == null) await _readSimRows();
       final simRows = _simRows ?? const <CRow>[];
-      if (_simDirectOk && simRows.isNotEmpty) {
+      if (_sims.isNotEmpty) rows = rows.map(_withSimLabel).toList();
+      if (simRows.isNotEmpty) {
         // الأسماء اتقرت من الشريحة نفسها، فنشيل نسخة النظام عشان متتكررش
         // (أرقام الخدمة SDN بتفضل لأنها مش من ضمن الأسماء).
-        rows = rows.where((r) {
-          if (!isSimType(r.accountType) || r.accountType == kSimRowType) return true;
-          final n = r.accountName.toLowerCase();
-          return n.contains('sdn') || n.contains('fdn');
-        }).toList();
+        // fix4: لكل شريحة لوحدها، ونسخ الشريحة اللي ظاهرة من غير حساب ولا رقم
+        // (حصل على vivo) بتتعرف من الاسم وتتشال برضو.
+        final direct = simRows.map((r) => r.accountLabel).toSet();
+        final simNames = simRows.map((r) => nameKey(r.name)).toSet();
+        rows = rows
+            .where((r) =>
+                !isSimMirrorRow(r, direct, simNames, allDirect: _simDirectOk))
+            .toList();
       }
-      if (_sims.isNotEmpty) rows = rows.map(_withSimLabel).toList();
       if (simRows.isNotEmpty) {
         rows = [...rows, ...simRows]..sort((a, b) {
             final byName = a.name.toLowerCase().compareTo(b.name.toLowerCase());
@@ -1571,6 +1614,8 @@ class _HomePageState extends State<HomePage> {
   Future<void> _readSimRows() async {
     final rows = <CRow>[];
     var allOk = true;
+    _simSubByLabel.clear();
+    _simReadNotes.clear();
     final info = await simAdnInfo();
     if (!info.usable) {
       _simRows = rows;
@@ -1585,7 +1630,13 @@ class _HomePageState extends State<HomePage> {
       for (var i = 0; i < _sims.length; i++) {
         if (_sims[i].slot == slot) label = simTitle(_sims[i], i);
       }
+      _simSubByLabel[label] = subId;
+      _simSubByLabel['SIM ${slot + 1}'] = subId;
       final res = await simReadRecords(subId);
+      _simReadNotes.add('$label: ${res['ok'] == true ? 'اتقرت' : 'فشلت'}'
+          ' · ${(res['records'] as List?)?.length ?? 0} اسم'
+          '${res['via'] != null ? ' · ${res['via']}' : ''}'
+          '${'${res['message'] ?? ''}'.isNotEmpty ? ' · ${res['message']}' : ''}');
       if (res['ok'] != true) {
         allOk = false;
         unawaited(logError(
@@ -2282,24 +2333,55 @@ class _HomePageState extends State<HomePage> {
         for (final c in await _fullContacts(fullIds))
           if (c.id != null) c.id!: c,
       };
-      for (var k = 0; k < fullIds.length; k += 20) {
-        final chunk = fullIds.sublist(k, (k + 20).clamp(0, fullIds.length));
+      // fix4: المسح بيتأكد إن الجهة اتمسحت فعلًا (قبل كده كان بيقول «اتحذف» حتى لو أندرويد
+      // متمسحش حاجة، زي نسخ الشريحة على vivo). اللي يفضل بنحاول نمسحه من الشريحة نفسها.
+      for (var k = 0; k < fullIds.length; k += 5) {
+        final chunk = fullIds.sublist(k, (k + 5).clamp(0, fullIds.length));
+        Map<String, dynamic> res;
         try {
-          await FlutterContacts.deleteAll(chunk);
-          for (final id in chunk) {
-            final c = full[id];
-            if (c == null) continue;
-            plan.add({
-              'kind': 'full',
-              'contact': c.toJson(),
-              'account': _primaryAccountKey(c),
-            });
-          }
-          deletedContacts += chunk.length;
+          res = _asMap(await kContactsChannel
+              .invokeMethod('deleteContacts', {'ids': chunk}));
         } catch (e, s) {
-          failed += chunk.length;
-          reasons.add('$e');
+          res = {'ok': false, 'message': '$e', 'deleted': [], 'remaining': []};
           unawaited(logError('delete: $e', s));
+        }
+        final gone = {for (final d in (res['deleted'] as List? ?? const [])) '$d'};
+        for (final id in gone) {
+          final c = full[id];
+          if (c == null) continue;
+          plan.add({
+            'kind': 'full',
+            'contact': c.toJson(),
+            'account': _primaryAccountKey(c),
+          });
+        }
+        deletedContacts += gone.length;
+        final remaining = (res['remaining'] as List? ?? const []).whereType<Map>();
+        final handled = <String>{...gone};
+        for (final r in remaining) {
+          final id = '${r['id']}';
+          handled.add(id);
+          final types = [for (final t in (r['types'] as List? ?? const [])) '$t'];
+          final simOk = await _deleteViaSim(byContact[id] ?? const [], plan);
+          if (simOk) {
+            deletedContacts++;
+            touchedSim = true;
+            continue;
+          }
+          failed++;
+          final why = types.isEmpty
+              ? 'نسخة الموبايل للشريحة، والموبايل مش بيسمح تتمسح من هنا'
+              : 'حساب ${types.map((t) => t.isEmpty ? 'الجهاز' : t).toSet().join('/')} رفض المسح';
+          reasons.add(why);
+          unawaited(logError(
+              'delete $id: still there · types=${types.join(',')} · visible=${r['visible']}',
+              null));
+        }
+        // لو القناة نفسها فشلت.
+        for (final id in chunk) {
+          if (handled.contains(id)) continue;
+          failed++;
+          reasons.add('${res['message']}');
         }
         step += chunk.length;
         _step(step);
@@ -2332,6 +2414,56 @@ class _HomePageState extends State<HomePage> {
       ]);
     }
     await _load(showSpinner: false);
+  }
+
+  /// fix4: بيمسح نسخة الشريحة اللي الموبايل عاملها عن طريق الشريحة نفسها (الاسم + الرقم).
+  /// بيدوّر على الاسم في أسماء الشريحة اللي اتقرت، ولو ملقاش بيجرب كل شريحة.
+  Future<bool> _deleteViaSim(List<CRow> rows, List<Map<String, dynamic>> plan) async {
+    if (rows.isEmpty) return false;
+    final simRows = _simRows ?? const <CRow>[];
+    var any = false;
+    for (final row in rows) {
+      final key = nameKey(row.name);
+      final matches = simRows.where((s) =>
+          nameKey(s.name) == key &&
+          (row.number.isEmpty ||
+              duplicateKey(s.number) == duplicateKey(row.number))).toList();
+      final tries = matches.isNotEmpty
+          ? matches
+          : [
+              if (row.number.isNotEmpty)
+                for (final sub in {
+                  ..._simSubByLabel.values,
+                  for (final x in _sims)
+                    if (x.subId >= 0) x.subId,
+                })
+                  CRow(
+                    contactId: 'sim:$sub:-1:0',
+                    name: row.name,
+                    number: row.number,
+                    accountLabel: 'SIM',
+                    accountType: kSimRowType,
+                    accountName: 'SIM',
+                  ),
+            ];
+      for (final s in tries) {
+        final name = _unnamed(s) ? '' : s.name;
+        final res = await simDeleteRecord(
+            simRowSub(s.contactId), simRowRecord(s.contactId), name, s.number);
+        if (res['ok'] == true) {
+          any = true;
+          plan.add({
+            'kind': 'sim',
+            'subId': simRowSub(s.contactId),
+            'name': name,
+            'number': s.number,
+          });
+          break;
+        }
+      }
+    }
+    if (any) _simDirty = true;
+    return any;
   }
 
   Future<void> _undoDelete() async {
@@ -2491,24 +2623,7 @@ class _HomePageState extends State<HomePage> {
 
   /// النسخ اللي في المكان ده بس (كل نسخة = RawContact على الحساب، أو سطر شريحة).
   Future<List<DupCopy>> _copiesIn(PlaceChoice choice) async {
-    if (choice.all) {
-      final byContact = <String, List<CRow>>{};
-      for (final r in _all) {
-        byContact.putIfAbsent(r.contactId, () => []).add(r);
-      }
-      return [
-        for (final e in byContact.entries)
-          DupCopy(
-            id: e.key,
-            contactId: e.key,
-            name: e.value.first.name,
-            numbers: [for (final r in e.value) if (r.number.isNotEmpty) r.number],
-            place: e.value.first.places.contains('+')
-                ? e.value.first.places
-                : e.value.first.accountLabel,
-          ),
-      ];
-    }
+    if (choice.all) return _copiesEverywhere();
     final t = choice.target!;
     if (t.sim) {
       return [
@@ -2541,6 +2656,217 @@ class _HomePageState extends State<HomePage> {
     ];
   }
 
+  /// fix4: كل النسخ في كل الأماكن نسخة نسخة (مش جهة جهة): نسخة Google لوحدها، ونسخة الشريحة لوحدها…
+  /// عشان نفس الرقم على الشريحة وعلى Google يبان مكرر، والمسح يشيل النسخة اللي اخترتها من مكانها بس.
+  final Map<String, Map<String, dynamic>> _dupMeta = {};
+
+  int? _subForLabel(String label) {
+    final known = _simSubByLabel[label];
+    if (known != null) return known;
+    for (var i = 0; i < _sims.length; i++) {
+      if (simTitle(_sims[i], i) == label && _sims[i].subId >= 0) {
+        return _sims[i].subId;
+      }
+    }
+    if (_sims.length == 1 && _sims[0].subId >= 0) return _sims[0].subId;
+    return null;
+  }
+
+  Future<List<DupCopy>> _copiesEverywhere() async {
+    _dupMeta.clear();
+    if (_simDirty || _simRows == null) await _readSimRows();
+    final simRows = _simRows ?? const <CRow>[];
+    final direct = simRows.map((r) => r.accountLabel).toSet();
+    final out = <DupCopy>[];
+    final res = _asMap(await kContactsChannel.invokeMethod('allRaws'));
+    if (res['ok'] != true) throw '${res['message']}';
+    for (final m in (res['raws'] as List? ?? const []).whereType<Map>()) {
+      final type = '${m['type'] ?? ''}';
+      final accName = '${m['accName'] ?? ''}';
+      if (isAppAccountType(type)) continue;
+      final phones = [
+        for (final n in (m['phones'] as List? ?? const []))
+          if ('$n'.trim().isNotEmpty) '$n',
+      ];
+      final probe = _withSimLabel(CRow(
+        contactId: '${m['contactId']}',
+        name: '${m['name'] ?? ''}',
+        number: phones.isEmpty ? '' : phones.first,
+        accountLabel: accountLabelOf(type, accName),
+        accountType: type,
+        accountName: accName,
+      ));
+      final sim = isSimType(type);
+      if (sim) {
+        final n = accName.toLowerCase();
+        if (n.contains('sdn') || n.contains('fdn')) continue;
+        // الشريحة دي اتقرت مباشرة: سطورها هي اللي بتمثلها.
+        if (direct.contains(probe.accountLabel)) continue;
+      }
+      final id = sim ? 'mirror:${m['rawId']}' : 'raw:${m['rawId']}';
+      _dupMeta[id] = {
+        'rawId': '${m['rawId']}',
+        'type': type,
+        'accName': accName,
+        'label': probe.accountLabel,
+      };
+      out.add(DupCopy(
+        id: id,
+        contactId: '${m['contactId']}',
+        name: '${m['name'] ?? ''}',
+        numbers: phones,
+        place: probe.accountLabel,
+      ));
+    }
+    for (final r in simRows) {
+      out.add(DupCopy(
+        id: r.contactId,
+        contactId: r.contactId,
+        name: r.name,
+        numbers: [r.number],
+        place: r.accountLabel,
+      ));
+    }
+    return out;
+  }
+
+  /// fix4: مسح نسخ من أماكن مختلفة: نسخ الحسابات بالـ rawId من حسابها بس، وسطور الشريحة
+  /// ونسخ الموبايل للشريحة عن طريق الشريحة. النسخة اللي هتفضل وحساباتها التانية مش بتتلمس.
+  Future<void> _deleteMixedCopies(Set<String> ids, List<DupCopy> copies) async {
+    final byId = {for (final c in copies) c.id: c};
+    final contactIds = {for (final id in ids) byId[id]?.contactId ?? ''};
+    final rows = _all.where((r) => contactIds.contains(r.contactId)).toList();
+    await _work('بيعمل نسخة احتياطية قبل الحذف...');
+    final backup = await _saveBackup(rows);
+    if (backup == null) {
+      _idle('مفيش حاجة اتمسحت: مش قادر أعمل النسخة الاحتياطية.');
+      return;
+    }
+    final list = ids.toList();
+    _steps('بيحذف المكرر', list.length);
+    final plan = <Map<String, dynamic>>[];
+    final reasons = <String>{};
+    var deleted = 0;
+    var done = 0;
+    var touchedSim = false;
+    for (final id in list) {
+      final copy = byId[id];
+      try {
+        if (copy == null) throw 'النسخة مش موجودة';
+        if (isSimRowId(id)) {
+          touchedSim = true;
+          final name = copy.unnamed ? '' : copy.name;
+          final number = copy.numbers.isEmpty ? '' : copy.numbers.first;
+          final res = await simDeleteRecord(
+              simRowSub(id), simRowRecord(id), name, number);
+          if (res['ok'] != true) {
+            throw '${simReason('${res['code']}')}: ${res['message']}';
+          }
+          plan.add({'kind': 'sim', 'subId': simRowSub(id), 'name': name, 'number': number});
+          deleted++;
+        } else {
+          final meta = _dupMeta[id] ?? const <String, dynamic>{};
+          final rawId = int.tryParse('${meta['rawId']}') ?? -1;
+          if (id.startsWith('mirror:')) {
+            // نسخة الموبايل للشريحة: لازم تتمسح من الشريحة، وإلا الموبايل بيرجّعها.
+            touchedSim = true;
+            final sub = _subForLabel('${meta['label']}');
+            var ok = false;
+            for (final number in copy.numbers) {
+              final res = await simDeleteRecord(sub ?? -1, -1, copy.name, number);
+              if (res['ok'] == true) {
+                ok = true;
+                plan.add({'kind': 'sim', 'subId': sub ?? -1, 'name': copy.name, 'number': number});
+              }
+            }
+            if (!ok) throw 'الشريحة مسحتش «${copy.name}»';
+            try {
+              await kContactsChannel.invokeMethod('deleteRaws', {
+                'type': meta['type'], 'name': meta['accName'], 'rawIds': [rawId],
+              });
+            } catch (_) {}
+            deleted++;
+          } else {
+            final res = _asMap(await kContactsChannel.invokeMethod('deleteRaws', {
+              'type': meta['type'],
+              'name': meta['accName'],
+              'rawIds': [rawId],
+            }));
+            final items = (res['items'] as List?) ?? const [];
+            if (items.isNotEmpty) plan.add({'kind': 'raw', 'items': items});
+            final n = (res['deleted'] as num?)?.toInt() ?? 0;
+            if (n == 0) throw '${res['message']}';
+            deleted += n;
+          }
+        }
+      } catch (e) {
+        reasons.add('$e');
+        unawaited(logError('dedupe delete $id: $e', null));
+      }
+      done++;
+      _step(done);
+    }
+    if (touchedSim) _simDirty = true;
+    if (!mounted) return;
+    final failed = list.length - deleted;
+    setState(() {
+      _busy = false;
+      _moving = false;
+      if (plan.isNotEmpty) {
+        _undoPlan = plan;
+        _undoCount = deleted;
+        _undoWhat = 'اتحذف {n} نسخة مكررة';
+        _lastBackup = backup;
+      }
+      _status = 'اتحذف $deleted نسخة مكررة'
+          '${failed > 0 ? ' · فشل $failed' : ''}';
+    });
+    if (plan.isNotEmpty) await _saveUndo();
+    if (failed > 0) {
+      await _resultDialog('الحذف مكملش كله', [
+        'اتحذف $deleted من ${list.length}',
+        'السبب: ${reasons.take(3).join(' / ')}',
+      ]);
+    } else {
+      _toast(_status);
+    }
+    await _load(showSpinner: false);
+  }
+
+  Future<void> _reviewEverywhere(List<DupCopy> copies) async {
+    final groups = dupGroupsOf(copies);
+    if (groups.isEmpty) return;
+    final victims = await Navigator.push<Set<String>>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => DedupePage(
+            copies: copies, groups: groups, dark: _dark, place: 'كل الأماكن'),
+      ),
+    );
+    if (victims == null || victims.isEmpty || !mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('حذف ${victims.length} نسخة'),
+        content: const Text(
+            'كل نسخة هتتمسح من مكانها بس. النسخة اللي اخترت إنها تفضل مش هتتلمس.\n'
+            'هتتعمل نسخة vCard قبل الحذف، وتقدر ترجعهم بـ «تراجع».'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text('احذف ${victims.length}',
+                style: const TextStyle(color: kRed)),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await _deleteMixedCopies(victims, copies);
+  }
+
   Future<void> _reviewDuplicates() async {
     final choice = await _pickPlace('المكرر في أنهي مكان؟',
         allLabel: 'كل الأماكن مع بعض');
@@ -2560,8 +2886,50 @@ class _HomePageState extends State<HomePage> {
     final groups = dupGroupsOf(copies);
     if (!mounted) return;
     if (groups.isEmpty) {
-      _idle('مفيش أرقام مكررة في «$place».');
-      _toast(_status);
+      if (choice.all) {
+        _idle('مفيش أرقام مكررة في «$place».');
+        _toast(_status);
+        return;
+      }
+      // fix4: مفيش جوه المكان ده، بس ممكن يكون فيه بين الأماكن (زي الشريحة وGoogle).
+      var cross = 0;
+      List<DupCopy> everywhere = const [];
+      try {
+        everywhere = await _copiesEverywhere();
+        final mine = copies.map((c) => c.id).toSet();
+        cross = dupGroupsOf(everywhere)
+            .where((g) => g.any((c) => mine.contains(c.id) ||
+                c.place == place))
+            .length;
+      } catch (e, s) {
+        unawaited(logError('dupes cross: $e', s));
+      }
+      _idle('مفيش أرقام مكررة جوه «$place».');
+      if (!mounted) return;
+      if (cross == 0) {
+        _toast(_status);
+        return;
+      }
+      final show = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('مراجعة المكرر'),
+          content: Text('مفيش مكرر جوه «$place»، بس فيه $cross رقم متكرر '
+              'بينه وبين أماكن تانية (زي الشريحة وGoogle).'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('خلاص'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('اعرضهم'),
+            ),
+          ],
+        ),
+      );
+      if (show != true || !mounted) return;
+      await _reviewEverywhere(everywhere);
       return;
     }
     _idle();
@@ -2596,7 +2964,11 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (ok != true || !mounted) return;
-    if (choice.all || choice.target!.sim) {
+    if (choice.all) {
+      await _deleteMixedCopies(victims, copies);
+      return;
+    }
+    if (choice.target!.sim) {
       await _doDelete(_all.where((r) => victims.contains(r.contactId)).toList());
       return;
     }
@@ -3869,6 +4241,10 @@ class _HomePageState extends State<HomePage> {
             onPressed: () => Navigator.pop(context, 5),
             child: const Text('سجل الأخطاء'),
           ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 10),
+            child: const Text('تقرير الحسابات والشرايح'),
+          ),
         ],
       ),
     );
@@ -3893,7 +4269,87 @@ class _HomePageState extends State<HomePage> {
         await _guard(_convertPlace);
       case 9:
         await _guard(_undoFromMenu);
+      case 10:
+        await _guard(_accountsReport);
     }
+  }
+
+  /// fix4: تقرير يتصور ويتبعت: كل حساب زي ما أندرويد شايفه (النوع والاسم وعدد النسخ وكام فيها رقم)،
+  /// وكل شريحة اتقرت إزاي. مفيش أسماء ولا أرقام في التقرير.
+  Future<void> _accountsReport() async {
+    await _work('بيجهز تقرير الحسابات...');
+    Map<String, dynamic> res;
+    try {
+      res = _asMap(await kContactsChannel.invokeMethod('accountsReport'));
+    } catch (e) {
+      res = {'ok': false, 'message': '$e'};
+    }
+    final lines = <String>[];
+    if (res['ok'] != true) {
+      lines.add('مش قادر يعمل التقرير: ${res['message']}');
+    } else {
+      lines.add('${res['maker'] ?? ''} · Android SDK ${res['sdk'] ?? ''}');
+      lines.add('جهات ظاهرة: ${res['contacts']} · من غير نسخة معروفة: ${res['orphans']}');
+      lines.add('');
+      lines.add('الحسابات (النوع | الاسم | نسخ | فيها رقم | ممسوحة):');
+      for (final a in (res['accounts'] as List? ?? const []).whereType<Map>()) {
+        final type = '${a['type']}'.isEmpty ? '(بدون نوع)' : '${a['type']}';
+        final name = _maskAccount('${a['name']}');
+        final set = '${a['dataSet'] ?? ''}'.isEmpty ? '' : ' [${a['dataSet']}]';
+        lines.add('• $type$set | $name | ${a['count']} | ${a['withPhones']} | ${a['deleted']}');
+      }
+      lines.add('');
+      lines.add('الشرايح:');
+      for (final m in (res['sims'] as List? ?? const []).whereType<Map>()) {
+        if (m['error'] != null) {
+          lines.add('• خطأ: ${m['error']}');
+          continue;
+        }
+        final slot = ((m['slot'] as num?)?.toInt() ?? 0) + 1;
+        lines.add('• SIM $slot (${m['displayName'] ?? ''} / ${m['carrier'] ?? ''}) sub=${m['subId']}'
+            ' · SimPhonebook: ${m['inSimPhonebook'] == true ? '${m['efCount']}/${m['efMax']} حد الاسم ${m['nameMax']}' : 'مش ظاهرة'}'
+            ' · قراية: ${m['readOk'] == true ? 'تمام' : 'فشلت'} ${m['records']} اسم'
+            '${m['via'] != null ? ' (${m['via']})' : ''}'
+            '${'${m['message'] ?? ''}'.isNotEmpty ? ' · ${m['message']}' : ''}');
+      }
+    }
+    if (_simReadNotes.isNotEmpty) {
+      lines.add('');
+      lines.add('آخر قراية في الشاشة:');
+      lines.addAll(_simReadNotes.map((n) => '• $n'));
+    }
+    final text = lines.join('\n');
+    unawaited(logError('accountsReport:\n$text', null));
+    _idle('');
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('تقرير الحسابات والشرايح'),
+        content: SingleChildScrollView(
+          child: SelectableText(text, style: const TextStyle(fontSize: 11)),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+            child: const Text('انسخ'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('تم'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// الإيميلات تتخبى في التقرير (أول حرفين بس)، وأسماء الشبكة/الشريحة تفضل زي ما هي.
+  String _maskAccount(String name) {
+    if (name.isEmpty) return '(بدون اسم)';
+    final at = name.indexOf('@');
+    if (at <= 0) return name;
+    final head = name.substring(0, at.clamp(0, 2));
+    return '$head…${name.substring(at)}';
   }
 
   Future<void> _showErrorLog() async {
@@ -4090,6 +4546,17 @@ class _HomePageState extends State<HomePage> {
   String _simLabelOf(CRow row) {
     if (_sims.isEmpty) return row.accountLabel;
     final account = row.accountName.trim();
+    // fix4: vivo بيسمي حساب الشريحة باسم الشبكة/الشريحة (زي «012»).
+    final lower = account.toLowerCase();
+    if (lower.isNotEmpty) {
+      for (var i = 0; i < _sims.length; i++) {
+        final d = _sims[i].displayName.trim().toLowerCase();
+        final c = _sims[i].carrier.trim().toLowerCase();
+        if ((d.isNotEmpty && d == lower) || (c.isNotEmpty && c == lower)) {
+          return simTitle(_sims[i], i);
+        }
+      }
+    }
     for (var i = 0; i < _sims.length; i++) {
       final icc = _sims[i].iccId;
       if (icc != null && account.isNotEmpty && account.contains(icc)) {
@@ -4109,7 +4576,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   CRow _withSimLabel(CRow row) {
-    if (!row.accountType.toLowerCase().contains('sim')) return row;
+    if (!isSimType(row.accountType) || row.accountType == kSimRowType) return row;
     final label = _simLabelOf(row);
     if (label == row.accountLabel) return row;
     return CRow(
