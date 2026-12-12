@@ -103,6 +103,7 @@ jobs:
           import android.database.Cursor
           import android.net.Uri
           import android.os.Build
+          import android.util.Base64
           import android.os.Handler
           import android.os.Looper
           import android.provider.ContactsContract
@@ -206,6 +207,35 @@ jobs:
                                   val id = (call.argument<Any>("contactId")?.toString() ?: "").toLongOrNull() ?: -1L
                                   val number = call.argument<String>("number") ?: ""
                                   bg(result) { deletePhone(id, number) }
+                              }
+                              "rawInAccount" -> {
+                                  val type = call.argument<String>("type") ?: ""
+                                  val name = call.argument<String>("name") ?: ""
+                                  bg(result) { rawInAccount(type, name) }
+                              }
+                              "deleteRaws" -> {
+                                  val type = call.argument<String>("type") ?: ""
+                                  val name = call.argument<String>("name") ?: ""
+                                  val ids = (call.argument<List<Any?>>("rawIds") ?: emptyList())
+                                      .mapNotNull { it?.toString()?.toLongOrNull() }
+                                  bg(result) { deleteRaws(type, name, ids) }
+                              }
+                              "rawsForContacts" -> {
+                                  val ids = (call.argument<List<Any?>>("contactIds") ?: emptyList())
+                                      .mapNotNull { it?.toString()?.toLongOrNull() }
+                                  bg(result) { rawsForContacts(ids) }
+                              }
+                              "renameRaws" -> {
+                                  val items = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
+                                  bg(result) { renameRaws(items) }
+                              }
+                              "restoreNames" -> {
+                                  val items = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
+                                  bg(result) { restoreNames(items) }
+                              }
+                              "restoreRaws" -> {
+                                  val items = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
+                                  bg(result) { restoreRaws(items) }
                               }
                               "addPhones" -> {
                                   val rows = call.argument<List<Map<String, Any?>>>("rows") ?: emptyList()
@@ -493,18 +523,6 @@ jobs:
                   return s.substring(0, s.offsetByCodePoints(0, count - 1))
               }
 
-              // بيقص الاسم لحد ما يدخل في مساحة الشريحة (حروف كاملة، ومن غير مسافة في الآخر).
-              private fun fitName(name: String, max: Int, measure: (String) -> Int): String {
-                  var out = name.trim()
-                  if (max <= 0) return out
-                  var guard = 0
-                  while (out.isNotEmpty() && measure(out) > max && guard < 200) {
-                      out = dropLastChar(out).trimEnd()
-                      guard++
-                  }
-                  return out
-              }
-
               private fun res(ok: Boolean, code: String, message: String, extra: Map<String, Any?> = emptyMap()): Map<String, Any?> {
                   val m = HashMap<String, Any?>()
                   m["ok"] = ok
@@ -512,6 +530,54 @@ jobs:
                   m["message"] = message
                   m.putAll(extra)
                   return m
+              }
+
+              // نتيجة محاولة كتابة واحدة على الشريحة.
+              private class SimTry(val ok: Boolean, val hard: Boolean, val code: String, val message: String)
+
+              /**
+               * بيجرب الاسم كامل الأول؛ لو الشريحة رفضته بيشيل حرف حرف من الآخر لحد ما تقبل
+               * (الشريحة هي اللي بتحدد بيدخل قد إيه). الحد اللي الشريحة بتعلنه مجرد تلميح
+               * عشان نتخطى محاولات طويلة أوي، مش حد ثابت. لو الاسم خلص، بيكتب الرقم مكان الاسم.
+               */
+              private fun writeWithRetry(
+                  original: String,
+                  number: String,
+                  hintMax: Int,
+                  measure: (String) -> Int,
+                  attempt: (String) -> SimTry,
+              ): Map<String, Any?> {
+                  var name = original
+                  var tries = 0
+                  var last = SimTry(false, false, "rejected", "")
+                  val tried = HashSet<String>()
+                  var usedHint = false
+                  while (tries < 40) {
+                      if (name.isEmpty()) name = number
+                      if (tried.add(name)) {
+                          tries++
+                          last = attempt(name)
+                          val extra = mapOf("name" to name, "number" to number, "shortened" to (name != original), "tries" to tries)
+                          if (last.ok) return res(true, "ok", "", extra)
+                          if (last.hard) return res(false, last.code, last.message, extra)
+                      }
+                      if (name == number) break
+                      // بعد رفض الاسم كامل: نقفز لأول طول الشريحة بتقول إنه بيدخل (لو أقصر)، وبعدين حرف حرف.
+                      if (!usedHint && hintMax > 0 && measure(name) > hintMax) {
+                          usedHint = true
+                          var fitted = name
+                          var g = 0
+                          while (fitted.isNotEmpty() && measure(fitted) > hintMax && g < 200) {
+                              fitted = dropLastChar(fitted).trimEnd()
+                              g++
+                          }
+                          name = fitted
+                          continue
+                      }
+                      name = dropLastChar(name).trimEnd()
+                  }
+                  return res(false, last.code, last.message.ifEmpty { "الشريحة مقبلتش السطر" },
+                      mapOf("name" to name, "number" to number, "shortened" to (name != original), "tries" to tries))
               }
 
               private fun simCopy(subId: Int, rawName: String, rawNumber: String): Map<String, Any?> {
@@ -527,67 +593,60 @@ jobs:
                       if (phoneMax > 0 && number.length > phoneMax) {
                           return res(false, "invalid_number", "الرقم أطول من المسموح على الشريحة ($phoneMax)", mapOf("number" to number))
                       }
-                      val nameMax = ef?.nameMax ?: 0
-                      var name = fitName(original, nameMax) { encodedLength(it) }
-                      if (name.isEmpty()) name = number.take(if (nameMax > 0) nameMax else number.length)
-                      val shortened = name != original
-                      val extra = mapOf("name" to name, "number" to number, "shortened" to shortened)
-                      val values = ContentValues().apply {
-                          put(SimPhonebookContract.SimRecords.NAME, name)
-                          put(SimPhonebookContract.SimRecords.PHONE_NUMBER, number)
+                      if (ef != null && ef.maxRecords > 0 && ef.recordCount >= ef.maxRecords) {
+                          return res(false, "full", "الشريحة مليانة (${ef.recordCount} من ${ef.maxRecords})", mapOf("number" to number))
                       }
-                      return try {
-                          val uri = contentResolver.insert(
-                              SimPhonebookContract.SimRecords.getContentUri(
-                                  subId,
-                                  SimPhonebookContract.ElementaryFiles.EF_ADN,
-                              ),
-                              values,
-                          )
-                          if (uri == null) {
-                              res(false, "rejected", "الشريحة مقبلتش السطر (insert رجع null)", extra)
-                          } else {
-                              res(true, "ok", "", extra)
-                          }
-                      } catch (e: IllegalStateException) {
+                      val uri = SimPhonebookContract.SimRecords.getContentUri(subId, SimPhonebookContract.ElementaryFiles.EF_ADN)
+                      fun fullNow(): SimRecordsFull? {
                           val after = efInfo(subId)
-                          if (after != null && after.maxRecords > 0 && after.recordCount >= after.maxRecords) {
-                              res(false, "full", "الشريحة مليانة (${after.recordCount} من ${after.maxRecords}) · ${err(e)}", extra)
-                          } else {
-                              res(false, "rejected", err(e), extra)
-                          }
-                      } catch (e: IllegalArgumentException) {
-                          res(false, "invalid", err(e), extra)
-                      } catch (e: SecurityException) {
-                          res(false, "permission", err(e), extra)
-                      } catch (e: Throwable) {
-                          res(false, "error", err(e), extra)
+                          return if (after != null && after.maxRecords > 0 && after.recordCount >= after.maxRecords) {
+                              SimRecordsFull(after.recordCount, after.maxRecords)
+                          } else null
                       }
-                  }
-                  // أندرويد 11 وأقدم: content://icc/adn
-                  val max = if (hasNonAscii(original)) 6 else 14
-                  var name = fitName(original, max) { it.length }
-                  if (name.isEmpty()) name = number.take(14)
-                  val shortened = name != original
-                  val extra = mapOf("name" to name, "number" to number, "shortened" to shortened)
-                  var last = ""
-                  for (uri in legacyUris(subId)) {
-                      try {
+                      return writeWithRetry(original, number, ef?.nameMax ?: 0, { encodedLength(it) }) { name ->
                           val values = ContentValues().apply {
-                              put("tag", name)
-                              put("number", number)
+                              put(SimPhonebookContract.SimRecords.NAME, name)
+                              put(SimPhonebookContract.SimRecords.PHONE_NUMBER, number)
                           }
-                          val inserted = contentResolver.insert(uri, values)
-                          if (inserted != null) return res(true, "ok", "", extra)
-                          last = "الشريحة مقبلتش السطر (ممكن تكون مليانة أو الاسم/الرقم مش مقبول)"
-                      } catch (e: SecurityException) {
-                          return res(false, "permission", err(e), extra)
-                      } catch (e: Throwable) {
-                          last = err(e)
+                          try {
+                              if (contentResolver.insert(uri, values) != null) {
+                                  SimTry(true, false, "ok", "")
+                              } else {
+                                  val f = fullNow()
+                                  if (f != null) SimTry(false, true, "full", "الشريحة مليانة (${f.count} من ${f.max})")
+                                  else SimTry(false, false, "rejected", "الشريحة مقبلتش السطر (insert رجع null)")
+                              }
+                          } catch (e: SecurityException) {
+                              SimTry(false, true, "permission", err(e))
+                          } catch (e: Throwable) {
+                              val f = fullNow()
+                              if (f != null) SimTry(false, true, "full", "الشريحة مليانة (${f.count} من ${f.max}) · ${err(e)}")
+                              else SimTry(false, false, "rejected", err(e))
+                          }
                       }
                   }
-                  return res(false, "rejected", last.ifEmpty { "مفيش طريقة كتابة على الشريحة" }, extra)
+                  // أندرويد 11 وأقدم: content://icc/adn — من غير أي حد ثابت للاسم، الشريحة هي اللي بتقرر.
+                  return writeWithRetry(original, number, 0, { it.length }) { name ->
+                      var last = SimTry(false, false, "rejected", "مفيش طريقة كتابة على الشريحة")
+                      for (u in legacyUris(subId)) {
+                          try {
+                              val values = ContentValues().apply {
+                                  put("tag", name)
+                                  put("number", number)
+                              }
+                              if (contentResolver.insert(u, values) != null) return@writeWithRetry SimTry(true, false, "ok", "")
+                              last = SimTry(false, false, "rejected", "الشريحة مقبلتش السطر (ممكن تكون مليانة أو الاسم/الرقم مش مقبول)")
+                          } catch (e: SecurityException) {
+                              return@writeWithRetry SimTry(false, true, "permission", err(e))
+                          } catch (e: Throwable) {
+                              last = SimTry(false, false, "rejected", err(e))
+                          }
+                      }
+                      last
+                  }
               }
+
+              private class SimRecordsFull(val count: Int, val max: Int)
 
               private fun q(s: String) = s.replace("'", "")
 
@@ -634,52 +693,42 @@ jobs:
                   val wanted = newName.trim().ifEmpty { cleaned }
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && record > 0) {
                       val ef = efInfo(subId)
-                      var fitted = fitName(wanted, ef?.nameMax ?: 0) { encodedLength(it) }
-                      if (fitted.isEmpty()) fitted = cleaned
-                      return try {
-                          val values = ContentValues().apply {
-                              put(SimPhonebookContract.SimRecords.NAME, fitted)
-                              put(SimPhonebookContract.SimRecords.PHONE_NUMBER, cleaned)
+                      val item = SimPhonebookContract.SimRecords.getItemUri(subId, SimPhonebookContract.ElementaryFiles.EF_ADN, record)
+                      return writeWithRetry(wanted, cleaned, ef?.nameMax ?: 0, { encodedLength(it) }) { fitted ->
+                          try {
+                              val values = ContentValues().apply {
+                                  put(SimPhonebookContract.SimRecords.NAME, fitted)
+                                  put(SimPhonebookContract.SimRecords.PHONE_NUMBER, cleaned)
+                              }
+                              if (contentResolver.update(item, values, null, null) > 0) SimTry(true, false, "ok", "")
+                              else SimTry(false, false, "rejected", "الشريحة مقبلتش التعديل")
+                          } catch (e: SecurityException) {
+                              SimTry(false, true, "permission", err(e))
+                          } catch (e: Throwable) {
+                              SimTry(false, false, "rejected", err(e))
                           }
-                          val n = contentResolver.update(
-                              SimPhonebookContract.SimRecords.getItemUri(
-                                  subId,
-                                  SimPhonebookContract.ElementaryFiles.EF_ADN,
-                                  record,
-                              ),
-                              values,
-                              null,
-                              null,
-                          )
-                          if (n > 0) {
-                              res(true, "ok", "", mapOf("name" to fitted, "shortened" to (fitted != wanted)))
-                          } else {
-                              res(false, "rejected", "الشريحة مقبلتش التعديل")
-                          }
-                      } catch (e: Throwable) {
-                          res(false, "error", err(e))
                       }
                   }
-                  val max = if (hasNonAscii(wanted)) 6 else 14
-                  var fitted = fitName(wanted, max) { it.length }
-                  if (fitted.isEmpty()) fitted = cleaned.take(14)
-                  var last = ""
-                  for (uri in legacyUris(subId)) {
-                      try {
-                          val values = ContentValues().apply {
-                              put("tag", name)
-                              put("number", number)
-                              put("newTag", fitted)
-                              put("newNumber", cleaned)
+                  return writeWithRetry(wanted, cleaned, 0, { it.length }) { fitted ->
+                      var last = SimTry(false, false, "rejected", "الشريحة مقبلتش التعديل")
+                      for (u in legacyUris(subId)) {
+                          try {
+                              val values = ContentValues().apply {
+                                  put("tag", name)
+                                  put("number", number)
+                                  put("newTag", fitted)
+                                  put("newNumber", cleaned)
+                              }
+                              if (contentResolver.update(u, values, null, null) > 0) return@writeWithRetry SimTry(true, false, "ok", "")
+                              last = SimTry(false, false, "rejected", "الشريحة مقبلتش التعديل")
+                          } catch (e: SecurityException) {
+                              return@writeWithRetry SimTry(false, true, "permission", err(e))
+                          } catch (e: Throwable) {
+                              last = SimTry(false, false, "rejected", err(e))
                           }
-                          val n = contentResolver.update(uri, values, null, null)
-                          if (n > 0) return res(true, "ok", "", mapOf("name" to fitted, "shortened" to (fitted != wanted)))
-                          last = "الشريحة مقبلتش التعديل"
-                      } catch (e: Throwable) {
-                          last = err(e)
                       }
+                      last
                   }
-                  return res(false, "rejected", last)
               }
 
               private fun simList(): List<Map<String, Any?>> {
@@ -1095,6 +1144,274 @@ jobs:
                       }
                   }
                   return res(failures.isEmpty(), if (failures.isEmpty()) "ok" else "partial", failures.joinToString(" | "), mapOf("added" to added))
+              }
+
+              // ------------------------------------------------------------ المكرر جوه حساب واحد
+
+              private fun accountSelection(type: String, name: String): Pair<String, Array<String>> =
+                  if (type.isEmpty()) {
+                      Pair("(${RawContacts.ACCOUNT_TYPE} IS NULL OR ${RawContacts.ACCOUNT_TYPE}='')", emptyArray())
+                  } else {
+                      Pair("${RawContacts.ACCOUNT_TYPE}=? AND ${RawContacts.ACCOUNT_NAME}=?", arrayOf(type, name))
+                  }
+
+              // كل النسخ (RawContacts) اللي على حساب واحد بس، باسم النسخة نفسها وأرقامها.
+              private fun rawInAccount(type: String, name: String): Map<String, Any?> {
+                  if (isAppType(type)) return res(false, "app", "ده حساب تطبيق")
+                  val (sel, args) = accountSelection(type, name)
+                  val raws = LinkedHashMap<Long, Long>()
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts._ID, RawContacts.CONTACT_ID),
+                      "$sel AND ${RawContacts.DELETED}=0",
+                      args,
+                      null,
+                  )?.use { c -> while (c.moveToNext()) raws[c.getLong(0)] = c.getLong(1) }
+                  val names = HashMap<Long, String>()
+                  val phones = HashMap<Long, ArrayList<String>>()
+                  for (chunk in raws.keys.toList().chunked(400)) {
+                      contentResolver.query(
+                          Data.CONTENT_URI,
+                          arrayOf(Data.RAW_CONTACT_ID, Data.MIMETYPE, "data1"),
+                          "${Data.RAW_CONTACT_ID} IN (${chunk.joinToString(",")}) AND ${Data.MIMETYPE} IN (?,?)",
+                          arrayOf(CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE, CommonDataKinds.Phone.CONTENT_ITEM_TYPE),
+                          null,
+                      )?.use { c ->
+                          while (c.moveToNext()) {
+                              val id = c.getLong(0)
+                              val v = c.getString(2) ?: continue
+                              if (c.getString(1) == CommonDataKinds.Phone.CONTENT_ITEM_TYPE) {
+                                  phones.getOrPut(id) { ArrayList() }.add(v)
+                              } else if (v.isNotBlank()) {
+                                  names[id] = v.trim()
+                              }
+                          }
+                      }
+                  }
+                  val list = raws.map { (id, contactId) ->
+                      mapOf(
+                          "rawId" to id.toString(),
+                          "contactId" to contactId.toString(),
+                          "name" to (names[id] ?: ""),
+                          "phones" to (phones[id] ?: emptyList<String>()),
+                      )
+                  }
+                  return res(true, "ok", "", mapOf("raws" to list))
+              }
+
+              private fun rowToMap(r: Row): Map<String, Any?> {
+                  val data = HashMap<String, Any?>()
+                  val blobs = HashMap<String, String>()
+                  for (k in r.values.keySet()) {
+                      if (k == Data.MIMETYPE) continue
+                      when (val v = r.values.get(k)) {
+                          is ByteArray -> blobs[k] = Base64.encodeToString(v, Base64.NO_WRAP)
+                          null -> {}
+                          else -> data[k] = v
+                      }
+                  }
+                  return mapOf("mime" to r.mime, "data" to data, "blobs" to blobs)
+              }
+
+              // بيمسح نسخ الحساب ده بس (بالـ RawContact)، وبيرجع بياناتها كاملة للتراجع.
+              // مبيلمسش أي نسخة على حساب تاني أو نسخة تطبيق.
+              private fun deleteRaws(type: String, name: String, ids: List<Long>): Map<String, Any?> {
+                  if (isAppType(type)) return res(false, "app", "ده حساب تطبيق")
+                  val items = ArrayList<Map<String, Any?>>()
+                  val failures = ArrayList<String>()
+                  var deleted = 0
+                  for (id in ids) {
+                      try {
+                          var rType: String? = null
+                          var rName: String? = null
+                          var found = false
+                          contentResolver.query(
+                              RawContacts.CONTENT_URI,
+                              arrayOf(RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+                              "${RawContacts._ID}=? AND ${RawContacts.DELETED}=0",
+                              arrayOf(id.toString()),
+                              null,
+                          )?.use { c -> if (c.moveToFirst()) { found = true; rType = c.getString(0); rName = c.getString(1) } }
+                          if (!found) { failures.add("$id: مش موجودة"); continue }
+                          val sameAccount = if (type.isEmpty()) (rType ?: "").isEmpty()
+                              else (rType ?: "") == type && (rName ?: "") == name
+                          if (!sameAccount || isAppType(rType)) { failures.add("$id: حساب تاني"); continue }
+                          val rows = readRows(listOf(id)).map { rowToMap(it) }
+                          val n = contentResolver.delete(ContentUris.withAppendedId(RawContacts.CONTENT_URI, id), null, null)
+                          if (n > 0) {
+                              deleted++
+                              items.add(mapOf("type" to (rType ?: ""), "name" to (rName ?: ""), "rows" to rows))
+                          } else {
+                              failures.add("$id: rejected")
+                          }
+                      } catch (e: Throwable) {
+                          failures.add(err(e))
+                      }
+                  }
+                  return res(failures.isEmpty(), if (failures.isEmpty()) "ok" else "partial", failures.take(3).joinToString(" | "),
+                      mapOf("deleted" to deleted, "items" to items))
+              }
+
+              // بيرجع النسخ اللي اتمسحت بـ deleteRaws على نفس الحساب.
+              private fun restoreRaws(items: List<Map<String, Any?>>): Map<String, Any?> {
+                  var restored = 0
+                  val failures = ArrayList<String>()
+                  for (item in items) {
+                      try {
+                          val type = (item["type"] as? String)?.ifEmpty { null }
+                          val name = (item["name"] as? String)?.ifEmpty { null }
+                          val ops = ArrayList<ContentProviderOperation>()
+                          ops.add(
+                              ContentProviderOperation.newInsert(RawContacts.CONTENT_URI)
+                                  .withValue(RawContacts.ACCOUNT_TYPE, type)
+                                  .withValue(RawContacts.ACCOUNT_NAME, if (type == null) null else name)
+                                  .build(),
+                          )
+                          for (row in (item["rows"] as? List<*>) ?: emptyList<Any?>()) {
+                              val m = row as? Map<*, *> ?: continue
+                              val mime = m["mime"] as? String ?: continue
+                              val b = ContentProviderOperation.newInsert(Data.CONTENT_URI)
+                                  .withValueBackReference(Data.RAW_CONTACT_ID, 0)
+                                  .withValue(Data.MIMETYPE, mime)
+                              for ((k, v) in (m["data"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()) {
+                                  val key = k as? String ?: continue
+                                  b.withValue(key, v)
+                              }
+                              for ((k, v) in (m["blobs"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()) {
+                                  val key = k as? String ?: continue
+                                  val str = v as? String ?: continue
+                                  b.withValue(key, Base64.decode(str, Base64.NO_WRAP))
+                              }
+                              ops.add(b.build())
+                          }
+                          contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                          restored++
+                      } catch (e: Throwable) {
+                          failures.add(err(e))
+                      }
+                  }
+                  return res(failures.isEmpty(), if (failures.isEmpty()) "ok" else "partial", failures.take(3).joinToString(" | "),
+                      mapOf("restored" to restored))
+              }
+
+              // ------------------------------------------------------------ تحويل الأسماء
+
+              // نسخ الجهات (RawContacts) على الحسابات المسموحة بس (من غير تطبيقات ولا نسخة الشريحة اللي في النظام).
+              private fun rawsForContacts(ids: List<Long>): Map<String, Any?> {
+                  val out = ArrayList<Map<String, Any?>>()
+                  for (chunk in ids.chunked(400)) {
+                      contentResolver.query(
+                          RawContacts.CONTENT_URI,
+                          arrayOf(RawContacts._ID, RawContacts.CONTACT_ID, RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+                          "${RawContacts.CONTACT_ID} IN (${chunk.joinToString(",")}) AND ${RawContacts.DELETED}=0",
+                          null,
+                          null,
+                      )?.use { c ->
+                          while (c.moveToNext()) {
+                              val type = c.getString(2) ?: ""
+                              if (isAppType(type) || type.lowercase().contains("sim")) continue
+                              out.add(
+                                  mapOf(
+                                      "rawId" to c.getLong(0).toString(),
+                                      "contactId" to c.getLong(1).toString(),
+                                      "type" to type,
+                                      "name" to (c.getString(3) ?: ""),
+                                  ),
+                              )
+                          }
+                      }
+                  }
+                  return res(true, "ok", "", mapOf("raws" to out))
+              }
+
+              private fun accountOfRaw(id: Long): String? {
+                  var type: String? = null
+                  var found = false
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts.ACCOUNT_TYPE),
+                      "${RawContacts._ID}=? AND ${RawContacts.DELETED}=0",
+                      arrayOf(id.toString()),
+                      null,
+                  )?.use { c -> if (c.moveToFirst()) { found = true; type = c.getString(0) ?: "" } }
+                  return if (found) type else null
+              }
+
+              // بيغير الاسم على نسخة واحدة بس (RawContact)، وبيرجع الاسم القديم بكل تفاصيله للتراجع.
+              private fun renameRaws(items: List<Map<String, Any?>>): Map<String, Any?> {
+                  val done = ArrayList<Map<String, Any?>>()
+                  val failures = ArrayList<String>()
+                  for (item in items) {
+                      try {
+                          val id = item["rawId"]?.toString()?.toLongOrNull() ?: continue
+                          val newName = (item["name"] as? String)?.trim() ?: continue
+                          if (newName.isEmpty()) continue
+                          val type = accountOfRaw(id)
+                          if (type == null) { failures.add("$id: مش موجودة"); continue }
+                          if (isAppType(type) || type.lowercase().contains("sim")) { failures.add("$id: حساب مش مسموح"); continue }
+                          val old = readRows(listOf(id))
+                              .filter { it.mime == CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE }
+                              .map { rowToMap(it) }
+                          val ops = ArrayList<ContentProviderOperation>()
+                          ops.add(
+                              ContentProviderOperation.newDelete(Data.CONTENT_URI)
+                                  .withSelection(
+                                      "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?",
+                                      arrayOf(id.toString(), CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE),
+                                  ).build(),
+                          )
+                          ops.add(
+                              ContentProviderOperation.newInsert(Data.CONTENT_URI)
+                                  .withValue(Data.RAW_CONTACT_ID, id)
+                                  .withValue(Data.MIMETYPE, CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                                  .withValue(CommonDataKinds.StructuredName.DISPLAY_NAME, newName)
+                                  .build(),
+                          )
+                          contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                          done.add(mapOf("rawId" to id.toString(), "rows" to old))
+                      } catch (e: Throwable) {
+                          failures.add(err(e))
+                      }
+                  }
+                  return res(failures.isEmpty(), if (failures.isEmpty()) "ok" else "partial", failures.take(3).joinToString(" | "),
+                      mapOf("done" to done))
+              }
+
+              // بيرجع الأسماء القديمة اللي renameRaws غيرها.
+              private fun restoreNames(items: List<Map<String, Any?>>): Map<String, Any?> {
+                  var restored = 0
+                  val failures = ArrayList<String>()
+                  for (item in items) {
+                      try {
+                          val id = item["rawId"]?.toString()?.toLongOrNull() ?: continue
+                          if (accountOfRaw(id) == null) { failures.add("$id: مش موجودة"); continue }
+                          val ops = ArrayList<ContentProviderOperation>()
+                          ops.add(
+                              ContentProviderOperation.newDelete(Data.CONTENT_URI)
+                                  .withSelection(
+                                      "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?",
+                                      arrayOf(id.toString(), CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE),
+                                  ).build(),
+                          )
+                          for (row in (item["rows"] as? List<*>) ?: emptyList<Any?>()) {
+                              val m = row as? Map<*, *> ?: continue
+                              val b = ContentProviderOperation.newInsert(Data.CONTENT_URI)
+                                  .withValue(Data.RAW_CONTACT_ID, id)
+                                  .withValue(Data.MIMETYPE, CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                              for ((k, v) in (m["data"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()) {
+                                  val key = k as? String ?: continue
+                                  b.withValue(key, v)
+                              }
+                              ops.add(b.build())
+                          }
+                          contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                          restored++
+                      } catch (e: Throwable) {
+                          failures.add(err(e))
+                      }
+                  }
+                  return res(failures.isEmpty(), if (failures.isEmpty()) "ok" else "partial", failures.take(3).joinToString(" | "),
+                      mapOf("restored" to restored))
               }
 
               // ------------------------------------------------------------ التحديث
