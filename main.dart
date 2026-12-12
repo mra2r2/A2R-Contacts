@@ -661,6 +661,48 @@ Future<Map<String, dynamic>> simReadRecords(int subscriptionId) async {
 /// بيكتب اسم ورقم على الشريحة. النتيجة فيها ok و code
 /// (ok / full / invalid / invalid_number / rejected / permission / error) و message
 /// وshortened لو الاسم اتقص عشان مساحة الشريحة.
+/// تقدير الأسماء بعد ما تتقص على قد الشريحة (exact = الشريحة قالت طولها).
+class SimFit {
+  final bool exact;
+  final List<String> fitted;
+  const SimFit(this.exact, this.fitted);
+}
+
+Future<SimFit> simFitNames(int subscriptionId, List<String> names) async {
+  try {
+    final map = _asMap(await kSimChannel.invokeMethod('simFit', {
+      'subscriptionId': subscriptionId,
+      'names': names,
+    }));
+    final list = (map['fitted'] as List?)?.map((e) => '$e').toList();
+    if (map['ok'] == true && list != null && list.length == names.length) {
+      return SimFit(map['exact'] == true, list);
+    }
+  } catch (e, s) {
+    unawaited(logError('simFit: $e', s));
+  }
+  return SimFit(false, names.map(estimateSimFit).toList());
+}
+
+/// تقدير احتياطي من غير الشريحة: 14 بايت (عربي ≈ 2 بايت للحرف + 1).
+String estimateSimFit(String name, {int max = 14}) {
+  var out = name.trim();
+  int len(String v) =>
+      v.runes.any((r) => r > 0x7F) ? v.runes.length * 2 + 1 : v.runes.length;
+  while (out.isNotEmpty && len(out) > max) {
+    final r = out.runes.toList()..removeLast();
+    out = String.fromCharCodes(r).trimRight();
+  }
+  return out;
+}
+
+/// الاسم اللي هيتكتب في النسخة الجديدة: «بالإنجليزي» بيحوّل العربي بس، والإنجليزي زي ما هو.
+String copyNameFor(String original, bool english, Map<String, String> ov) {
+  final name = original.trim();
+  if (!english || !hasArabic(name)) return name;
+  return toEnglishName(name, overrides: ov);
+}
+
 Future<Map<String, dynamic>> simCopyRecord(
     int subscriptionId, String name, String number) async {
   try {
@@ -730,7 +772,7 @@ String simReason(String code) {
 /// النقل بيمسح نسخ الحسابات القديمة بس، مش الجهة كلها ولا نسخ التطبيقات.
 Future<Map<String, dynamic>> copyContactTo(
     String contactId, String type, String name, bool move,
-    {bool newestOnly = false}) async {
+    {bool newestOnly = false, String? newName}) async {
   try {
     return _asMap(await kContactsChannel.invokeMethod('copyContact', {
       'contactId': contactId,
@@ -738,6 +780,7 @@ Future<Map<String, dynamic>> copyContactTo(
       'name': name,
       'move': move,
       'newestOnly': newestOnly,
+      if (newName != null && newName.trim().isNotEmpty) 'newName': newName.trim(),
     }));
   } catch (e) {
     return {'ok': false, 'code': 'error', 'message': '$e'};
@@ -1104,8 +1147,13 @@ class _HomePageState extends State<HomePage> {
   int _downloadReceived = 0;
   int _downloadTotal = 0;
   String? _updateError;
+  // v fix3: شريط التراجع بيظهر بعد العملية بس، وبيختفي لوحده.
+  bool _undoVisible = false;
+  Timer? _undoTimer;
+  bool _reloadPending = false;
 
   bool get _dark => themeNotifier.value == ThemeMode.dark;
+  bool get _working => _busy || _moving;
 
   @override
   void initState() {
@@ -1117,8 +1165,128 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    _undoTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  // -------------------------------------------------------- fix3: تقدم/نتيجة/تراجع
+
+  /// أي عملية من الشاشة الرئيسية بتعدي من هنا: مفيش عمليتين مع بعض، شريط التراجع
+  /// القديم بيختفي، ولو حصل خطأ مش متوقع الشاشة مبتفضلش مقفولة.
+  Future<void> _guard(Future<void> Function() work) async {
+    if (_working) {
+      _toast('استنى العملية اللي شغالة تخلص.');
+      return;
+    }
+    _hideUndo();
+    try {
+      await work();
+    } catch (e, s) {
+      unawaited(logError('action: $e', s));
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _moving = false;
+          _status = 'حصل خطأ: $e';
+        });
+        await _resultDialog('حصل خطأ', ['$e']);
+      }
+    } finally {
+      if (mounted && _working) {
+        setState(() {
+          _busy = false;
+          _moving = false;
+          _progressLabel = 'بينقل';
+        });
+      }
+    }
+  }
+
+  /// بيبدأ مؤشر التقدم (من غير عدد)، وبيستنى فريم عشان يبان قبل الشغل التقيل.
+  Future<void> _work(String label) async {
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _status = label;
+    });
+    await WidgetsBinding.instance.endOfFrame;
+  }
+
+  /// بيوقف المؤشر قبل نافذة أو صفحة بتستنى قرارك.
+  void _idle([String status = '']) {
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _moving = false;
+      _status = status;
+    });
+  }
+
+  void _steps(String label, int total) {
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _moving = true;
+      _progressLabel = label;
+      _moveDone = 0;
+      _moveTotal = total;
+    });
+  }
+
+  void _step(int done) {
+    if (!mounted) return;
+    setState(() => _moveDone = done);
+  }
+
+  void _toast(String message) {
+    if (!mounted || message.trim().isEmpty) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(SnackBar(
+      content: Text(message, maxLines: 3, overflow: TextOverflow.ellipsis),
+      duration: const Duration(seconds: 4),
+    ));
+  }
+
+  void _showUndo() {
+    _undoTimer?.cancel();
+    if (!mounted || _undoPlan.isEmpty) return;
+    setState(() => _undoVisible = true);
+    _undoTimer = Timer(const Duration(seconds: 15), _hideUndo);
+  }
+
+  void _hideUndo() {
+    _undoTimer?.cancel();
+    _undoTimer = null;
+    if (mounted && _undoVisible) setState(() => _undoVisible = false);
+  }
+
+  /// نص التراجع: الصيغة فيها {n} مكان العدد (ونسخ قديمة من غيرها العدد في الآخر).
+  String get _undoText => _undoWhat.contains('{n}')
+      ? _undoWhat.replaceAll('{n}', '$_undoCount')
+      : '$_undoWhat $_undoCount';
+
+  Future<void> _undoFromMenu() async {
+    if (_undoPlan.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('تراجع عن آخر عملية'),
+        content: Text('آخر عملية: $_undoText.\nهترجع زي ما كانت قبلها.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('رجّعها'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await _undoDelete();
   }
 
   Future<bool> _ensurePermission() async {
@@ -1173,12 +1341,16 @@ class _HomePageState extends State<HomePage> {
       }
       final total = response.contentLength;
       var received = 0;
+      var shown = 0;
       sink = target.openWrite();
       await for (final chunk in response) {
         if (_cancelDownload) break;
         sink.add(chunk);
         received += chunk.length;
         if (!mounted) return;
+        // fix3: تحديث الشاشة كل ربع ميجا بس، مش مع كل جزء صغير.
+        if (received - shown < 262144 && received != total) continue;
+        shown = received;
         setState(() {
           _downloadReceived = received;
           _downloadTotal = total > 0 ? total : 0;
@@ -1315,7 +1487,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _load({bool showSpinner = true}) async {
-    if (_loading) return;
+    // fix3: لو في قراية شغالة، نقرا تاني بعدها عشان التغيير الجديد يبان (كان بيتساب).
+    if (_loading) {
+      _reloadPending = true;
+      return;
+    }
+    _reloadPending = false;
     setState(() {
       _loading = true;
       if (showSpinner) _status = 'بيقرا الأسماء...';
@@ -1370,12 +1547,15 @@ class _HomePageState extends State<HomePage> {
         if (rows.isEmpty) {
           _status = 'مفيش جهات اتصال على الجهاز.';
         } else {
-          _status = _simNeedsPermission
-              ? 'الأسماء اللي على الشريحة ظاهرة، ومحتاج إذن الهاتف عشان يعرف رقم الشريحة'
-              : 'اضغط على أي اسم للخيارات · علّم من المربع عشان تحدد';
+          if (showSpinner || _status.isEmpty) {
+            _status = _simNeedsPermission
+                ? 'الأسماء اللي على الشريحة ظاهرة، ومحتاج إذن الهاتف عشان يعرف رقم الشريحة'
+                : 'اضغط على أي اسم للخيارات · علّم من المربع عشان تحدد';
+          }
         }
         _applyFilter();
       });
+      if (_reloadPending) unawaited(_load(showSpinner: false));
     } catch (e, s) {
       unawaited(logError('load: $e', s));
       if (!mounted) return;
@@ -1383,6 +1563,7 @@ class _HomePageState extends State<HomePage> {
         _loading = false;
         _status = 'حصل خطأ في قراءة جهات الاتصال: $e';
       });
+      if (_reloadPending) unawaited(_load(showSpinner: false));
     }
   }
 
@@ -1491,6 +1672,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _toggle(CRow row) {
+    _hideUndo();
     setState(() {
       if (!_selected.remove(row.key)) _selected.add(row.key);
     });
@@ -1590,7 +1772,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _restoreBackup() async {
-    setState(() => _status = 'بيدور على نسخة احتياطية...');
+    await _work('بيدور على نسخة احتياطية...');
     var files = <File>[];
     try {
       final dir = await getApplicationDocumentsDirectory();
@@ -1603,7 +1785,8 @@ class _HomePageState extends State<HomePage> {
     } catch (_) {}
     if (!mounted) return;
     if (files.isEmpty) {
-      setState(() => _status = 'مفيش نسخة احتياطية محفوظة على الجهاز.');
+      _idle('مفيش نسخة احتياطية محفوظة على الجهاز.');
+      _toast(_status);
       return;
     }
     final latest = files.first;
@@ -1612,7 +1795,8 @@ class _HomePageState extends State<HomePage> {
     try {
       text = await latest.readAsString();
     } catch (e) {
-      setState(() => _status = 'مش قادر يقرا النسخة: $e');
+      _idle('مش قادر يقرا النسخة: $e');
+      _toast(_status);
       return;
     }
     await _importVcards(text, 'النسخة: $fileName');
@@ -1626,9 +1810,11 @@ class _HomePageState extends State<HomePage> {
       setState(() => _status = 'مفيش ملف اتفتح.');
       return;
     }
+    await _work('بيقرا الملف...');
     final entries = parseVcards(text);
     if (entries.isEmpty) {
-      setState(() => _status = 'الملف مش فيه أسماء مفهومة.');
+      _idle('الملف مش فيه أسماء مفهومة.');
+      _toast(_status);
       return;
     }
     final existing = <String>{};
@@ -1636,7 +1822,7 @@ class _HomePageState extends State<HomePage> {
       final key = duplicateKey(row.number);
       if (key != null) existing.add(key);
     }
-    setState(() => _status = '');
+    _idle();
     final picked = await Navigator.push<List<Map<String, dynamic>>>(
       context,
       MaterialPageRoute(
@@ -1652,9 +1838,11 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _importVcards(String text, String sourceName) async {
+    await _work('بيقرا $sourceName...');
     final entries = parseVcards(text);
     if (entries.isEmpty) {
-      setState(() => _status = '$sourceName مفيهاش أسماء.');
+      _idle('$sourceName مفيهاش أسماء.');
+      _toast(_status);
       return;
     }
     final existing = <String>{};
@@ -1690,9 +1878,10 @@ class _HomePageState extends State<HomePage> {
       });
     }
     if (!mounted) return;
-    setState(() => _status = '');
+    _idle();
     if (pending.isEmpty) {
-      setState(() => _status = 'كل اللي في $sourceName موجود عندك بالفعل.');
+      _idle('كل اللي في $sourceName موجود عندك بالفعل.');
+      _toast(_status);
       return;
     }
     final ok = await showDialog<bool>(
@@ -1730,10 +1919,8 @@ class _HomePageState extends State<HomePage> {
     } catch (_) {}
     if (!mounted) return;
 
-    setState(() {
-      _busy = true;
-      _status = 'بيضيف 0 من ${pending.length}';
-    });
+    _steps('بيضيف', pending.length);
+    await WidgetsBinding.instance.endOfFrame;
     var done = 0;
     var failed = 0;
     final reasons = <String>{};
@@ -1790,14 +1977,16 @@ class _HomePageState extends State<HomePage> {
         unawaited(logError('add from $sourceName: $e', s));
       }
       if (!mounted) return;
-      setState(() => _status = 'بيضيف ${done + failed} من ${pending.length}');
+      _step(done + failed);
     }
     if (!mounted) return;
     setState(() {
       _busy = false;
+      _moving = false;
       _status = 'اتضاف $done اسم من $sourceName'
           '${failed > 0 ? ' · فشل $failed' : ''}';
     });
+    if (failed == 0) _toast(_status);
     if (failed > 0) {
       await _resultDialog(
         'حصلت مشكلة في الإضافة',
@@ -1849,13 +2038,15 @@ class _HomePageState extends State<HomePage> {
         .replaceAll('-', '')
         .split('.')
         .first;
-    setState(() => _status = 'بيجهز ملف الأسماء...');
-    final uri =
-        await saveVcfFile('A2R-Contacts-$stamp.vcf', await _vcard(_all));
+    await _work('بيجهز ملف الأسماء ($contacts جهة)...');
+    final text = await _vcard(_all);
+    _idle();
+    final uri = await saveVcfFile('A2R-Contacts-$stamp.vcf', text);
     if (!mounted) return;
-    setState(() => _status = uri == null
+    _idle(uri == null
         ? 'مفيش ملف اتحفظ.'
         : 'اتحفظ ملف فيه $contacts جهة اتصال');
+    _toast(_status);
   }
 
   // -------------------------------------------------------- الحذف والتراجع
@@ -1970,6 +2161,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _saveUndo() async {
+    // fix3: الشريط بيظهر بعد العملية بس (مش مع كل فتح للتطبيق) وبيختفي بعد 15 ثانية.
+    if (_undoPlan.isEmpty) {
+      _hideUndo();
+    } else {
+      _showUndo();
+    }
     try {
       final file = await _undoFile();
       if (_undoPlan.isEmpty) {
@@ -2009,10 +2206,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _doDelete(List<CRow> rows, {bool numbersOnly = false}) async {
-    setState(() {
-      _busy = true;
-      _status = 'بيعمل نسخة وبيمسح...';
-    });
+    await _work('بيعمل نسخة احتياطية قبل الحذف...');
     final backup = await _saveBackup(rows);
     if (backup == null) {
       setState(() {
@@ -2033,8 +2227,11 @@ class _HomePageState extends State<HomePage> {
       byContact.putIfAbsent(row.contactId, () => []).add(row);
     }
     final fullIds = <String>[];
+    var step = 0;
+    _steps('بيحذف', byContact.length);
     for (final entry in byContact.entries) {
       final id = entry.key;
+      if (isSimRowId(id) || partial.contains(id)) _step(++step);
       if (isSimRowId(id)) {
         touchedSim = true;
         for (final row in entry.value) {
@@ -2080,40 +2277,53 @@ class _HomePageState extends State<HomePage> {
       fullIds.add(id);
     }
     if (fullIds.isNotEmpty) {
-      try {
-        final contacts = await _fullContacts(fullIds);
-        final fullPlan = [
-          for (final c in contacts)
-            {
+      // fix3: على دفعات صغيرة عشان التقدم يبان، وفشل دفعة ميوقفش الباقي.
+      final full = <String, Contact>{
+        for (final c in await _fullContacts(fullIds))
+          if (c.id != null) c.id!: c,
+      };
+      for (var k = 0; k < fullIds.length; k += 20) {
+        final chunk = fullIds.sublist(k, (k + 20).clamp(0, fullIds.length));
+        try {
+          await FlutterContacts.deleteAll(chunk);
+          for (final id in chunk) {
+            final c = full[id];
+            if (c == null) continue;
+            plan.add({
               'kind': 'full',
               'contact': c.toJson(),
               'account': _primaryAccountKey(c),
-            },
-        ];
-        await FlutterContacts.deleteAll(fullIds);
-        plan.addAll(fullPlan);
-        deletedContacts += fullIds.length;
-      } catch (e, s) {
-        failed += fullIds.length;
-        reasons.add('$e');
-        unawaited(logError('delete: $e', s));
+            });
+          }
+          deletedContacts += chunk.length;
+        } catch (e, s) {
+          failed += chunk.length;
+          reasons.add('$e');
+          unawaited(logError('delete: $e', s));
+        }
+        step += chunk.length;
+        _step(step);
       }
     }
     if (!mounted) return;
     setState(() {
-      _undoPlan = plan;
-      _undoCount = rows.length;
-      _undoWhat = 'اتحذف';
-      _lastBackup = backup;
+      if (plan.isNotEmpty) {
+        _undoPlan = plan;
+        _undoCount = deletedContacts + deletedNumbers;
+        _undoWhat = 'اتحذف {n}';
+        _lastBackup = backup;
+      }
       _selected.clear();
       _busy = false;
+      _moving = false;
       if (touchedSim) _simDirty = true;
       _status = 'اتحذف'
           '${deletedContacts > 0 ? ' $deletedContacts جهة اتصال' : ''}'
           '${deletedNumbers > 0 ? ' $deletedNumbers رقم' : ''}'
-          '${failed > 0 ? ' · فشل $failed' : ''} · النسخة: $backup';
+          '${failed > 0 ? ' · فشل $failed' : ''}';
     });
-    await _saveUndo();
+    if (plan.isNotEmpty) await _saveUndo();
+    if (failed == 0) _toast(_status);
     if (failed > 0) {
       await _resultDialog('الحذف مكملش كله', [
         'اتحذف ${deletedContacts + deletedNumbers}',
@@ -2127,10 +2337,9 @@ class _HomePageState extends State<HomePage> {
   Future<void> _undoDelete() async {
     final plan = _undoPlan;
     if (plan.isEmpty) return;
-    setState(() {
-      _busy = true;
-      _status = 'بيرجع الأسماء...';
-    });
+    _hideUndo();
+    _steps('بيرجّع', plan.length);
+    await WidgetsBinding.instance.endOfFrame;
     var restored = 0;
     var failed = 0;
     final reasons = <String>{};
@@ -2205,15 +2414,18 @@ class _HomePageState extends State<HomePage> {
         reasons.add('$e');
         unawaited(logError('undo: $e', s));
       }
+      _step(restored + failed);
     }
     if (!mounted) return;
     setState(() {
       _busy = false;
+      _moving = false;
       _undoPlan = [];
       _undoCount = 0;
-      _status = 'رجع $restored${failed > 0 ? ' · فشل $failed' : ''}';
+      _status = 'اترجعت آخر عملية${failed > 0 ? ' · فشل $failed' : ''}';
     });
     await _saveUndo();
+    if (failed == 0) _toast(_status);
     if (failed > 0) {
       await _resultDialog('التراجع مكملش كله', [
         'رجع $restored',
@@ -2228,7 +2440,7 @@ class _HomePageState extends State<HomePage> {
   /// اختيار مكان واحد (حساب Google معيّن / الجهاز / Exchange / SIM 1 / SIM 2)،
   /// وممكن «كل الأماكن». حسابات التطبيقات (واتساب وغيره) مش بتظهر أبدًا.
   Future<PlaceChoice?> _pickPlace(String title, {String? allLabel}) async {
-    setState(() => _status = 'بيجهز الأماكن...');
+    await _work('بيجهز الأماكن...');
     var targets = <Target>[];
     try {
       targets = await loadTargets(sims: true);
@@ -2236,7 +2448,7 @@ class _HomePageState extends State<HomePage> {
       unawaited(logError('pickPlace: $e', s));
     }
     if (!mounted) return null;
-    setState(() => _status = '');
+    _idle();
     final simRows = _simRows ?? const <CRow>[];
     int countOf(Target t) => t.sim
         ? simRows.where((r) => simRowSub(r.contactId) == t.subId).length
@@ -2334,23 +2546,25 @@ class _HomePageState extends State<HomePage> {
         allLabel: 'كل الأماكن مع بعض');
     if (choice == null || !mounted) return;
     final place = choice.all ? 'كل الأماكن' : choice.target!.label;
-    setState(() => _status = 'بيدور على المكرر في «$place»...');
+    await _work('بيدور على المكرر في «$place»...');
     List<DupCopy> copies;
     try {
       copies = await _copiesIn(choice);
     } catch (e, s) {
       unawaited(logError('dupes: $e', s));
       if (!mounted) return;
-      setState(() => _status = 'مش قادر يقرا «$place»: $e');
+      _idle('مش قادر يقرا «$place»: $e');
+      await _resultDialog('مراجعة المكرر', ['مش قادر يقرا «$place»', '$e']);
       return;
     }
     final groups = dupGroupsOf(copies);
     if (!mounted) return;
     if (groups.isEmpty) {
-      setState(() => _status = 'مفيش أرقام مكررة في «$place».');
+      _idle('مفيش أرقام مكررة في «$place».');
+      _toast(_status);
       return;
     }
-    setState(() => _status = '');
+    _idle();
     final victims = await Navigator.push<Set<String>>(
       context,
       MaterialPageRoute(
@@ -2397,57 +2611,147 @@ class _HomePageState extends State<HomePage> {
         if (rawIds.contains(c.id)) c.contactId,
     };
     final rows = _all.where((r) => contactIds.contains(r.contactId)).toList();
-    setState(() {
-      _busy = true;
-      _status = 'بيعمل نسخة وبيمسح...';
-    });
+    await _work('بيعمل نسخة احتياطية قبل الحذف...');
     final backup = await _saveBackup(rows);
     if (backup == null) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _status = 'مفيش حاجة اتمسحت: مش قادر أعمل النسخة الاحتياطية.';
-      });
+      _idle('مفيش حاجة اتمسحت: مش قادر أعمل النسخة الاحتياطية.');
       return;
     }
-    Map<String, dynamic> res;
-    try {
-      res = _asMap(await kContactsChannel.invokeMethod('deleteRaws', {
-        'type': target.type,
-        'name': target.name,
-        'rawIds': rawIds.toList(),
-      }));
-    } catch (e) {
-      res = {'ok': false, 'message': '$e', 'deleted': 0, 'items': []};
-    }
-    final deleted = (res['deleted'] as num?)?.toInt() ?? 0;
-    final items = (res['items'] as List?) ?? const [];
-    if (res['ok'] != true) {
-      unawaited(logError('deleteRaws: ${res['message']}', null));
+    // fix3: على دفعات عشان شريط التقدم يتحرك، وكل دفعة ليها تراجع.
+    final ids = rawIds.toList();
+    _steps('بيحذف من «${target.label}»', ids.length);
+    final plan = <Map<String, dynamic>>[];
+    final reasons = <String>{};
+    var deleted = 0;
+    for (var k = 0; k < ids.length; k += 15) {
+      final chunk = ids.sublist(k, (k + 15).clamp(0, ids.length));
+      Map<String, dynamic> res;
+      try {
+        res = _asMap(await kContactsChannel.invokeMethod('deleteRaws', {
+          'type': target.type,
+          'name': target.name,
+          'rawIds': chunk,
+        }));
+      } catch (e) {
+        res = {'ok': false, 'message': '$e', 'deleted': 0, 'items': []};
+      }
+      deleted += (res['deleted'] as num?)?.toInt() ?? 0;
+      final items = (res['items'] as List?) ?? const [];
+      if (items.isNotEmpty) plan.add({'kind': 'raw', 'items': items});
+      if (res['ok'] != true) {
+        reasons.add('${res['message']}');
+        unawaited(logError('deleteRaws: ${res['message']}', null));
+      }
+      _step((k + chunk.length).clamp(0, ids.length));
     }
     if (!mounted) return;
+    final failed = ids.length - deleted;
     setState(() {
       _busy = false;
-      if (items.isNotEmpty) {
-        _undoPlan = [
-          {'kind': 'raw', 'items': items},
-        ];
+      _moving = false;
+      if (plan.isNotEmpty) {
+        _undoPlan = plan;
         _undoCount = deleted;
-        _undoWhat = 'اتحذف من «${target.label}»';
+        _undoWhat = 'اتحذف {n} نسخة من «${target.label}»';
         _lastBackup = backup;
       }
-      _status = 'اتحذف $deleted نسخة من «${target.label}»'
-          '${deleted < rawIds.length ? ' · فشل ${rawIds.length - deleted}' : ''}'
-          ' · النسخة: $backup';
+      _status = 'اتحذف $deleted نسخة مكررة من «${target.label}»'
+          '${failed > 0 ? ' · فشل $failed' : ''}';
     });
-    await _saveUndo();
-    if (res['ok'] != true) {
+    if (plan.isNotEmpty) await _saveUndo();
+    if (failed > 0) {
       await _resultDialog('الحذف مكملش كله', [
-        'اتحذف $deleted من ${rawIds.length}',
-        'السبب: ${res['message']}',
+        'اتحذف $deleted من ${ids.length}',
+        'السبب: ${reasons.take(3).join(' / ')}',
       ]);
+    } else {
+      _toast(_status);
     }
     await _load(showSpinner: false);
+  }
+
+  // -------------------------------------------------------- fix3: الأسماء في النسخ/النقل
+
+  /// «زي ما هي» = false، «بالإنجليزي» = true، إلغاء = null.
+  Future<bool?> _askNameStyle({required bool move, required String body}) {
+    return showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(move ? 'تنقل الأسماء إزاي؟' : 'تنسخ الأسماء إزاي؟'),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('زي ما هي'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('بالإنجليزي'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _learnFrom(List<CopyItem> items, Map<String, String> ov) {
+    for (final i in items) {
+      if (!hasArabic(i.original) || i.name.trim() == i.auto.trim()) continue;
+      if (i.name.trim().isEmpty) continue;
+      ov.addAll(learnCorrections(i.original, i.auto, i.name.trim()));
+    }
+  }
+
+  /// أسماء الشريحة: بالإنجليزي → معاينة دايمًا؛ زي ما هي → معاينة لو في اسم هيتقص بس.
+  /// بيرجع (الأرقام اللي هتتنسخ، والاسم لكل واحد) أو null لو اتلغى.
+  Future<(List<CRow>, Map<String, String>)?> _simNames(
+      List<CRow> rows, int subId, String label,
+      {required bool english, required bool move}) async {
+    await _work('بيجهز الأسماء...');
+    final ov =
+        english ? await loadTranslitOverrides() : <String, String>{};
+    final items = <CopyItem>[];
+    for (final r in rows) {
+      final original = _unnamed(r) ? '' : r.name.trim();
+      items.add(CopyItem(
+        key: r.key,
+        original: original,
+        auto: copyNameFor(original, english, ov),
+        places: '${r.number} · ${r.accountLabel}',
+      ));
+    }
+    final fit = await simFitNames(subId, [for (final i in items) i.auto]);
+    for (var k = 0; k < items.length; k++) {
+      items[k].fitted = fit.fitted[k];
+    }
+    if (!mounted) return null;
+    _idle();
+    final needPreview = english || items.any((i) => i.willShorten);
+    if (needPreview) {
+      final ok = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => CopyPreviewPage(
+            items: items,
+            title: '${move ? 'نقل' : 'نسخ'} على $label',
+            action: move ? 'انقل' : 'انسخ',
+            simSubId: subId,
+            exactFit: fit.exact,
+            english: english,
+          ),
+        ),
+      );
+      if (ok != true || !mounted) return null;
+      if (english) {
+        _learnFrom(items, ov);
+        await saveTranslitOverrides(ov);
+      }
+    }
+    final picked = {for (final i in items) if (i.selected) i.key: i.name.trim()};
+    return (rows.where((r) => picked.containsKey(r.key)).toList(), picked);
   }
 
   // -------------------------------------------------------- تحويل للإنجليزي
@@ -2481,7 +2785,7 @@ class _HomePageState extends State<HomePage> {
       setState(() => _status = 'مفيش أسماء عربي في اللي معلّم عليه.');
       return;
     }
-    setState(() => _status = 'بيجهز التحويل...');
+    await _work('بيجهز التحويل...');
     final ov = await loadTranslitOverrides();
     final items = <ConvItem>[];
     try {
@@ -2515,7 +2819,7 @@ class _HomePageState extends State<HomePage> {
         allLabel: 'كل الأماكن');
     if (choice == null || !mounted) return;
     final place = choice.all ? 'كل الأماكن' : choice.target!.label;
-    setState(() => _status = 'بيجهز أسامي «$place»...');
+    await _work('بيجهز أسامي «$place»...');
     final ov = await loadTranslitOverrides();
     final items = <ConvItem>[];
     try {
@@ -2563,7 +2867,8 @@ class _HomePageState extends State<HomePage> {
     } catch (e, s) {
       unawaited(logError('convert place: $e', s));
       if (!mounted) return;
-      setState(() => _status = 'مش قادر يقرا «$place»: $e');
+      _idle('مش قادر يقرا «$place»: $e');
+      await _resultDialog('التحويل للإنجليزي', ['مش قادر يقرا «$place»', '$e']);
       return;
     }
     items.sort((a, b) => a.arabic.compareTo(b.arabic));
@@ -2574,10 +2879,11 @@ class _HomePageState extends State<HomePage> {
       List<ConvItem> items, String place, Map<String, String> ov) async {
     if (!mounted) return;
     if (items.isEmpty) {
-      setState(() => _status = 'مفيش أسماء عربي تتحول في «$place».');
+      _idle('مفيش أسماء عربي تتحول في «$place».');
+      _toast(_status);
       return;
     }
-    setState(() => _status = '');
+    _idle();
     final ok = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
@@ -2606,17 +2912,10 @@ class _HomePageState extends State<HomePage> {
     if (learned) await saveTranslitOverrides(ov);
     final ids = {for (final i in items) i.contactId};
     final rows = _all.where((r) => ids.contains(r.contactId)).toList();
-    setState(() {
-      _busy = true;
-      _status = 'بيعمل نسخة...';
-    });
+    await _work('بيعمل نسخة احتياطية قبل التحويل...');
     final backup = await _saveBackup(rows);
     if (backup == null) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _status = 'مفيش حاجة اتغيرت: مش قادر أعمل النسخة الاحتياطية.';
-      });
+      _idle('مفيش حاجة اتغيرت: مش قادر أعمل النسخة الاحتياطية.');
       return;
     }
     if (!mounted) return;
@@ -2694,12 +2993,13 @@ class _HomePageState extends State<HomePage> {
       if (plan.isNotEmpty) {
         _undoPlan = plan;
         _undoCount = done;
-        _undoWhat = 'اتحوّل للإنجليزي';
+        _undoWhat = 'اتحوّل {n} اسم للإنجليزي';
         _lastBackup = backup;
       }
-      _status = 'اتحوّل $done اسم${failed > 0 ? ' · فشل $failed' : ''} · النسخة: $backup';
+      _status = 'اتحوّل $done اسم للإنجليزي${failed > 0 ? ' · فشل $failed' : ''}';
     });
-    await _saveUndo();
+    if (plan.isNotEmpty) await _saveUndo();
+    if (failed == 0) _toast(_status);
     if (failed > 0) {
       await _resultDialog('التحويل مكملش كله', [
         'اتحوّل $done',
@@ -2794,7 +3094,7 @@ class _HomePageState extends State<HomePage> {
         if (!mounted) return;
         setState(() {
           _busy = false;
-          _status = 'اتحفظ واتنقل على «${target.label}» · النسخة: $backup';
+          _status = 'اتحفظ واتنقل على «${target.label}»';
         });
       } else {
         if (!mounted) return;
@@ -2803,6 +3103,7 @@ class _HomePageState extends State<HomePage> {
           _status = 'اتحفظت التعديلات';
         });
       }
+      _toast(_status);
       await _load(showSpinner: false);
     } catch (e, s) {
       unawaited(logError('edit: $e', s));
@@ -2811,6 +3112,7 @@ class _HomePageState extends State<HomePage> {
         _busy = false;
         _status = 'مش عارف يحفظ: $e';
       });
+      await _resultDialog('التعديل متحفظش', ['$e']);
     }
   }
 
@@ -2840,9 +3142,10 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _busy = false;
         _status = res['ok'] == true
-            ? 'اتنقل على «${target.label}» · النسخة: $backup'
+            ? 'اتنقل على «${target.label}»'
             : 'اتنسخ على «${target.label}» بس متمسحش من الشريحة: ${res['message']}';
       });
+      _toast(_status);
       await _load(showSpinner: false);
       return;
     }
@@ -2862,6 +3165,7 @@ class _HomePageState extends State<HomePage> {
               : 'اتحفظت التعديلات')
           : 'مش عارف يحفظ على الشريحة: ${simReason('${res['code']}')} · ${res['message']}';
     });
+    _toast(_status);
     await _load(showSpinner: false);
   }
 
@@ -2955,7 +3259,7 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (name == null || name.isEmpty) return;
-    setState(() => _status = 'بيعدل الاسم...');
+    await _work('بيعدل الاسم...');
     if (isSimRowId(row.contactId)) {
       final res = await simUpdateRecord(simRowSub(row.contactId),
           simRowRecord(row.contactId), '', row.number, name, row.number);
@@ -2963,9 +3267,10 @@ class _HomePageState extends State<HomePage> {
       if (res['ok'] != true) {
         unawaited(logError('simUpdate: ${res['code']} ${res['message']}', null));
       }
-      setState(() => _status = res['ok'] == true
+      _idle(res['ok'] == true
           ? 'اتغير الاسم لـ ${res['name'] ?? name}'
           : 'مش عارف يعدل الاسم: ${simReason('${res['code']}')} · ${res['message']}');
+      _toast(_status);
       await _load(showSpinner: false);
       return;
     }
@@ -2973,10 +3278,12 @@ class _HomePageState extends State<HomePage> {
       final contact = await _fetchFull(row.contactId);
       if (contact == null) throw 'الجهة مش موجودة';
       await FlutterContacts.update(contact.copyWith(name: Name(first: name)));
-      setState(() => _status = 'اتغير الاسم لـ $name');
+      _idle('اتغير الاسم لـ $name');
+      _toast(_status);
       await _load(showSpinner: false);
     } catch (e) {
-      setState(() => _status = 'مش عارف يعدل الاسم: $e');
+      _idle('مش عارف يعدل الاسم: $e');
+      _toast(_status);
     }
   }
 
@@ -3041,11 +3348,10 @@ class _HomePageState extends State<HomePage> {
       setState(() => _status = 'علّم على أرقام فيها أرقام الأول.');
       return;
     }
-    if (_busy || _moving) return;
-    setState(() => _status = 'بيشوف الشريحة...');
+    await _work('بيشوف الشريحة...');
     final info = await simAdnInfo();
     if (!mounted) return;
-    setState(() => _status = '');
+    _idle();
     if (!info.usable) {
       await _resultDialog('النسخ على الشريحة', [
         info.supported || info.legacy
@@ -3061,7 +3367,6 @@ class _HomePageState extends State<HomePage> {
       context: context,
       builder: (context) {
         var pick = 0;
-        var english = false;
         return StatefulBuilder(
           builder: (context, setDialog) {
             final target = info.files[pick];
@@ -3069,8 +3374,8 @@ class _HomePageState extends State<HomePage> {
             final scheme = Theme.of(context).colorScheme;
             return AlertDialog(
               title: Text(info.files.length > 1
-                  ? 'نسخ $total رقم على الشريحة'
-                  : 'نسخ $total رقم على SIM $slot'),
+                  ? 'تنسخ $total رقم على الشريحة إزاي؟'
+                  : 'تنسخ $total رقم على SIM $slot إزاي؟'),
               content: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -3102,15 +3407,12 @@ class _HomePageState extends State<HomePage> {
                         style: TextStyle(fontSize: 12.5, color: scheme.outline),
                       ),
                     ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: english,
-                      onChanged: (v) => setDialog(() => english = v),
-                      title: const Text('اكتب الأسماء بالإنجليزي على الشريحة',
-                          style: TextStyle(fontSize: 13.5)),
-                      subtitle: const Text(
-                          'على الشريحة بس، والاسم الأصلي زي ما هو. الإنجليزي بيدخل فيه حروف أكتر.',
-                          style: TextStyle(fontSize: 11.5)),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        '«بالإنجليزي» بيكتب النسخة اللي على الشريحة بس بالإنجليزي (والأصل زي ما هو)، وهتراجع الأسماء الأول.',
+                        style: TextStyle(fontSize: 12.5, color: scheme.outline),
+                      ),
                     ),
                   ],
                 ),
@@ -3122,8 +3424,13 @@ class _HomePageState extends State<HomePage> {
                 ),
                 TextButton(
                   onPressed: () => Navigator.pop(
-                      context, {...target, 'english': english}),
-                  child: const Text('انسخ'),
+                      context, {...target, 'english': false}),
+                  child: const Text('زي ما هي'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(
+                      context, {...target, 'english': true}),
+                  child: const Text('بالإنجليزي'),
                 ),
               ],
             );
@@ -3134,24 +3441,29 @@ class _HomePageState extends State<HomePage> {
     if (picked == null || !mounted) return;
     final slot = ((picked['slot'] as num?)?.toInt() ?? 0) + 1;
     final subscriptionId = (picked['subscriptionId'] as num?)?.toInt() ?? -1;
-    await _runSimCopy(rows, subscriptionId, 'SIM $slot',
-        english: picked['english'] == true);
+    final english = picked['english'] == true;
+    final prepared = await _simNames(rows, subscriptionId, 'SIM $slot',
+        english: english, move: false);
+    if (prepared == null || !mounted) return;
+    await _runSimCopy(prepared.$1, subscriptionId, 'SIM $slot',
+        english: english, names: prepared.$2);
   }
 
   /// بينسخ (أو بينقل) الأرقام على الشريحة واحد واحد، والتقدم ظاهر،
   /// وفي الآخر نافذة فيها اتعمل كام وفشل كام وليه.
   Future<void> _runSimCopy(List<CRow> rows, int subscriptionId, String label,
-      {bool move = false, bool english = false}) async {
-    final overrides =
-        english ? await loadTranslitOverrides() : const <String, String>{};
+      {bool move = false, bool english = false, Map<String, String>? names}) async {
+    if (rows.isEmpty) return;
+    final overrides = english && names == null
+        ? await loadTranslitOverrides()
+        : const <String, String>{};
     String? backup;
     if (move) {
-      setState(() => _status = 'بيعمل نسخة...');
+      await _work('بيعمل نسخة احتياطية قبل النقل...');
       backup = await _saveBackup(rows);
       if (backup == null) {
         if (!mounted) return;
-        setState(() =>
-            _status = 'مفيش حاجة اتنقلت: مش قادر أعمل النسخة الاحتياطية.');
+        _idle('مفيش حاجة اتنقلت: مش قادر أعمل النسخة الاحتياطية.');
         return;
       }
     }
@@ -3159,7 +3471,7 @@ class _HomePageState extends State<HomePage> {
     setState(() {
       _busy = true;
       _moving = true;
-      _progressLabel = move ? 'بينقل على الشريحة' : 'بينسخ على الشريحة';
+      _progressLabel = '${move ? 'بينقل' : 'بينسخ'}${english ? ' بالإنجليزي' : ''} على $label';
       _moveDone = 0;
       _moveTotal = rows.length;
       _status = move ? 'بينقل على الشريحة...' : 'بينسخ على الشريحة...';
@@ -3173,8 +3485,11 @@ class _HomePageState extends State<HomePage> {
     final copied = <CRow>[];
     for (final row in rows) {
       var name = _unnamed(row) ? '' : row.name.trim();
-      if (english && name.isNotEmpty) {
-        name = toEnglishName(name, overrides: overrides);
+      final chosen = names?[row.key];
+      if (chosen != null) {
+        name = chosen;
+      } else if (english && name.isNotEmpty) {
+        name = copyNameFor(name, true, overrides);
       }
       final res = await simCopyRecord(subscriptionId, name, row.number.trim());
       final code = '${res['code']}';
@@ -3275,6 +3590,10 @@ class _HomePageState extends State<HomePage> {
     final ok = failed == 0 && stop.isEmpty && removeFailed == 0;
     await _resultDialog(ok ? 'تم' : 'حصلت مشكلة', [
       '$verb $done رقم على $label',
+      if (english)
+        move
+            ? 'الأسماء اتكتبت بالإنجليزي على $label'
+            : 'الأسماء اتكتبت بالإنجليزي على $label، والأصل زي ما هو',
       if (shortened > 0) 'اتقص اسم $shortened عشان مساحة الشريحة',
       if (failed > 0) 'فشل $failed',
       if (stop == 'full') 'الشريحة مليانة فوقفنا، وفاضل $rest متنسخوش',
@@ -3284,7 +3603,7 @@ class _HomePageState extends State<HomePage> {
       if (move && removed > 0) 'اتمسح $removed من مكانه القديم',
       if (move && removeFailed > 0)
         '$removeFailed رقم اتنسخ بس متمسحش من مكانه القديم',
-      if (backup != null) 'النسخة: $backup',
+      if (backup != null) 'اتعملت نسخة احتياطية قبل النقل',
     ]);
     await _load(showSpinner: false);
   }
@@ -3297,8 +3616,7 @@ class _HomePageState extends State<HomePage> {
       setState(() => _status = 'علّم على الأسماء الأول.');
       return;
     }
-    if (_busy || _moving) return;
-    setState(() => _status = 'بيجيب الحسابات...');
+    await _work('بيجيب الحسابات...');
     List<Target> targets = [];
     try {
       targets = await loadTargets(sims: true);
@@ -3306,6 +3624,7 @@ class _HomePageState extends State<HomePage> {
       unawaited(logError('targets: $e', s));
     }
     if (!mounted) return;
+    _idle();
     final hasNumbers = rows.any((r) => r.number.trim().isNotEmpty);
     final options = targets
         .where((t) => !rows.every((r) => r.accountLabel == t.label ||
@@ -3336,32 +3655,72 @@ class _HomePageState extends State<HomePage> {
     if (picked.sim) {
       final withNumbers =
           rows.where((r) => r.number.trim().isNotEmpty).toList();
-      await _runSimCopy(withNumbers, picked.subId, picked.label, move: move);
+      final english = await _askNameStyle(
+        move: move,
+        body: '${move ? 'هيتنقل' : 'هيتنسخ'} ${withNumbers.length} رقم على ${picked.label} (اسم ورقم بس).\n'
+            '«بالإنجليزي» بيكتب النسخة اللي على الشريحة بس بالإنجليزي، وهتراجع الأسماء الأول.',
+      );
+      if (english == null || !mounted) return;
+      final prepared = await _simNames(withNumbers, picked.subId, picked.label,
+          english: english, move: move);
+      if (prepared == null || !mounted) return;
+      await _runSimCopy(prepared.$1, picked.subId, picked.label,
+          move: move, english: english, names: prepared.$2);
       return;
     }
     final target = picked.label;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(move ? 'تأكيد النقل' : 'تأكيد النسخ'),
-        content: Text(move
-            ? 'هيتنقل ${rows.length} رقم من ${contacts.length} جهة اتصال إلى «$target».\n'
-                'هتتعمل نسخة vCard قبل النقل، والاسم والصورة والأرقام هيفضلوا زي ما هما.'
-            : 'هيتنسخ ${rows.length} رقم من ${contacts.length} جهة اتصال على «$target».\n'
-                'الأصل هيفضل مكانه، والاسم والصورة والأرقام هيتنسخوا زي ما هما.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('إلغاء'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(move ? 'انقل' : 'انسخ'),
-          ),
-        ],
-      ),
+    final english = await _askNameStyle(
+      move: move,
+      body: move
+          ? 'هيتنقل ${rows.length} رقم من ${contacts.length} جهة اتصال إلى «$target».\n'
+              'هتتعمل نسخة احتياطية قبل النقل، والصورة والأرقام هيتنقلوا زي ما هما.'
+          : 'هيتنسخ ${rows.length} رقم من ${contacts.length} جهة اتصال على «$target».\n'
+              'الأصل هيفضل مكانه زي ما هو، والصورة والأرقام هيتنسخوا.',
     );
-    if (ok != true || !mounted) return;
+    if (english == null || !mounted) return;
+    // «بالإنجليزي»: معاينة إجباري قبل الكتابة، والاسم الجديد للنسخة الجديدة بس.
+    final newNames = <String, String>{};
+    if (english) {
+      await _work('بيجهز الأسماء...');
+      final ov = await loadTranslitOverrides();
+      final items = <CopyItem>[];
+      final seen = <String>{};
+      for (final r in rows) {
+        if (!seen.add(r.contactId)) continue;
+        final original = _unnamed(r) ? '' : r.name.trim();
+        items.add(CopyItem(
+          key: r.contactId,
+          original: original,
+          auto: copyNameFor(original, true, ov),
+          places: r.places.isNotEmpty ? r.places : r.accountLabel,
+        ));
+      }
+      if (!mounted) return;
+      _idle();
+      final ok = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => CopyPreviewPage(
+            items: items,
+            title: '${move ? 'نقل' : 'نسخ'} على $target',
+            action: move ? 'انقل' : 'انسخ',
+            english: true,
+          ),
+        ),
+      );
+      if (ok != true || !mounted) return;
+      _learnFrom(items, ov);
+      await saveTranslitOverrides(ov);
+      contacts
+        ..clear()
+        ..addAll([for (final i in items) if (i.selected) i.key]);
+      for (final i in items) {
+        if (i.selected && i.name.trim().isNotEmpty && i.name.trim() != i.original) {
+          newNames[i.key] = i.name.trim();
+        }
+      }
+      if (contacts.isEmpty) return;
+    }
 
     setState(() {
       _busy = true;
@@ -3395,9 +3754,10 @@ class _HomePageState extends State<HomePage> {
           touchedSim = true;
           final simRows = rows.where((r) => r.contactId == id).toList();
           final first = simRows.first;
+          final wanted = newNames[id] ?? (_unnamed(first) ? null : first.name);
           await createInTarget(
             Contact(
-              name: _unnamed(first) ? null : Name(first: first.name),
+              name: wanted == null ? null : Name(first: wanted),
               phones: [
                 for (final r in simRows)
                   if (r.number.isNotEmpty) Phone(number: r.number),
@@ -3414,7 +3774,8 @@ class _HomePageState extends State<HomePage> {
           }
           done++;
         } else {
-          final res = await copyContactTo(id, picked.type, picked.name, move);
+          final res = await copyContactTo(id, picked.type, picked.name, move,
+              newName: newNames[id]);
           if (res['ok'] == true) {
             done++;
             if (move && res['appOnly'] == true) appOnly++;
@@ -3442,9 +3803,10 @@ class _HomePageState extends State<HomePage> {
       _progressLabel = 'بينقل';
       _selected.clear();
       _status = '$past $done جهة اتصال على «$target»'
-          '${failed > 0 ? ' · فشل $failed' : ''}'
-          '${backup != null ? ' · النسخة: $backup' : ''}';
+          '${english ? ' بالإنجليزي' : ''}'
+          '${failed > 0 ? ' · فشل $failed' : ''}';
     });
+    if (failed == 0 && appOnly == 0) _toast(_status);
     if (failed > 0 || appOnly > 0) {
       await _resultDialog(failed > 0 ? 'حصلت مشكلة' : 'تم', [
         '$past $done جهة اتصال على «$target»',
@@ -3459,6 +3821,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _showMenu() async {
+    _hideUndo();
     final which = await showDialog<int>(
       context: context,
       builder: (context) => SimpleDialog(
@@ -3484,6 +3847,12 @@ class _HomePageState extends State<HomePage> {
             onPressed: () => Navigator.pop(context, 2),
             child: const Text('مراجعة المكرر'),
           ),
+          if (_undoPlan.isNotEmpty)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, 9),
+              child: Text('تراجع عن آخر عملية ($_undoText)',
+                  maxLines: 2, overflow: TextOverflow.ellipsis),
+            ),
           SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 8),
             child: const Text('تحويل كل الأسامي للإنجليزي'),
@@ -3505,11 +3874,11 @@ class _HomePageState extends State<HomePage> {
     );
     switch (which) {
       case 0:
-        await _backupAll();
+        await _guard(_backupAll);
       case 1:
-        await _restoreBackup();
+        await _guard(_restoreBackup);
       case 2:
-        await _reviewDuplicates();
+        await _guard(_reviewDuplicates);
       case 3:
         await _showSort();
       case 4:
@@ -3517,11 +3886,13 @@ class _HomePageState extends State<HomePage> {
       case 5:
         await _showErrorLog();
       case 6:
-        await _openNamesFile();
+        await _guard(_openNamesFile);
       case 7:
-        await _saveNamesFile();
+        await _guard(_saveNamesFile);
       case 8:
-        await _convertPlace();
+        await _guard(_convertPlace);
+      case 9:
+        await _guard(_undoFromMenu);
     }
   }
 
@@ -3558,13 +3929,15 @@ class _HomePageState extends State<HomePage> {
       setState(() => _status = 'مفيش أسماء تعملها نسخة.');
       return;
     }
-    setState(() => _status = 'بيعمل نسخة...');
+    await _work('بيعمل نسخة احتياطية لكل الأسماء...');
     final path = await _saveBackup(_all);
     if (path == null) {
-      setState(() => _status = 'مش قادر يعمل النسخة.');
+      _idle('مش قادر يعمل النسخة.');
+      await _resultDialog('النسخة الاحتياطية', ['مش قادر يعمل النسخة، شوف «سجل الأخطاء».']);
       return;
     }
-    setState(() => _status = 'النسخة: $path (${_all.length} اسم)');
+    _idle('اتعملت نسخة فيها ${_all.length} رقم، شاركها أو احفظها برا التطبيق.');
+    _toast(_status);
     await _shareBackup(path);
   }
 
@@ -3799,7 +4172,7 @@ class _HomePageState extends State<HomePage> {
         borderRadius: BorderRadius.circular(14),
         child: InkWell(
           borderRadius: BorderRadius.circular(14),
-          onTap: () => _showActions(row),
+          onTap: () => _guard(() => _showActions(row)),
           onLongPress: () => _toggle(row),
           child: Container(
             decoration: BoxDecoration(
@@ -3895,7 +4268,7 @@ class _HomePageState extends State<HomePage> {
                           if (_unnamed(row))
                             InkWell(
                               borderRadius: BorderRadius.circular(8),
-                              onTap: _busy ? null : () => _rename(row),
+                              onTap: _working ? null : () => _guard(() => _rename(row)),
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 4, vertical: 2),
@@ -3973,7 +4346,9 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
-      body: Column(
+      body: Stack(
+        children: [
+      Column(
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
@@ -4083,7 +4458,7 @@ class _HomePageState extends State<HomePage> {
               onBrowser: _openUpdatePage,
               onClose: () => setState(() => _update = null),
             ),
-          if (_loading) const LinearProgressIndicator(minHeight: 2),
+          if (_loading && !_working) const LinearProgressIndicator(minHeight: 3),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
             child: Align(
@@ -4143,7 +4518,7 @@ class _HomePageState extends State<HomePage> {
                       ),
                       if (!_moving)
                         TextButton(
-                          onPressed: _busy ? null : _copyToSim,
+                          onPressed: _working ? null : () => _guard(_copyToSim),
                           child: Text(
                             'نسخ على الشريحة',
                             style: TextStyle(
@@ -4154,7 +4529,7 @@ class _HomePageState extends State<HomePage> {
                         ),
                       if (!_moving)
                         TextButton(
-                          onPressed: _busy ? null : _convertSelected,
+                          onPressed: _working ? null : () => _guard(_convertSelected),
                           child: Text(
                             'للإنجليزي',
                             style: TextStyle(
@@ -4183,9 +4558,9 @@ class _HomePageState extends State<HomePage> {
                     children: [
                       Expanded(
                         child: OutlinedButton(
-                          onPressed: _busy || _moving
+                          onPressed: _working
                               ? null
-                              : () => _transfer(move: false),
+                              : () => _guard(() => _transfer(move: false)),
                           style: OutlinedButton.styleFrom(
                               padding: const EdgeInsets.symmetric(horizontal: 6)),
                           child: const Text('نسخ لحساب',
@@ -4195,9 +4570,9 @@ class _HomePageState extends State<HomePage> {
                       const SizedBox(width: 6),
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: _busy || _moving
+                          onPressed: _working
                               ? null
-                              : () => _transfer(move: true),
+                              : () => _guard(() => _transfer(move: true)),
                           style: OutlinedButton.styleFrom(
                               padding: const EdgeInsets.symmetric(horizontal: 6)),
                           icon: const Icon(Icons.drive_file_move_outline,
@@ -4209,7 +4584,7 @@ class _HomePageState extends State<HomePage> {
                       const SizedBox(width: 6),
                       Expanded(
                         child: FilledButton.tonal(
-                          onPressed: _busy || _moving ? null : _confirmDelete,
+                          onPressed: _working ? null : () => _guard(_confirmDelete),
                           style: FilledButton.styleFrom(
                             backgroundColor: dark
                                 ? const Color(0xFF4C1D1D)
@@ -4225,15 +4600,17 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
             ),
-          if (_undoPlan.isNotEmpty)
+          if (_undoPlan.isNotEmpty && _undoVisible && !_working)
             Container(
               color: dark ? const Color(0xFF3F2D12) : const Color(0xFFFFF7ED),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
               child: Row(
                 children: [
                   Expanded(
                     child: Text(
-                      '$_undoWhat $_undoCount',
+                      _undoText,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 13,
                         color: dark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
@@ -4241,7 +4618,7 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                   TextButton(
-                    onPressed: _undoDelete,
+                    onPressed: () => _guard(_undoDelete),
                     child: const Text('تراجع'),
                   ),
                   if (_lastBackup != null)
@@ -4249,10 +4626,93 @@ class _HomePageState extends State<HomePage> {
                       onPressed: () => _shareBackup(_lastBackup!),
                       child: const Text('مشاركة النسخة'),
                     ),
+                  IconButton(
+                    tooltip: 'اقفل',
+                    onPressed: _hideUndo,
+                    icon: const Icon(Icons.close, size: 18),
+                    color: dark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
+                  ),
                 ],
               ),
             ),
         ],
+      ),
+          if (_working) ...[
+            // fix3: الشاشة بتتقفل خفيف أثناء الشغل، والتقدم ظاهر فوق مهما كان فيه تحديد أو لأ.
+            const Positioned.fill(
+              child: ModalBarrier(dismissible: false, color: Color(0x33000000)),
+            ),
+            Positioned(
+              top: 10,
+              left: 12,
+              right: 12,
+              child: _progressCard(dark),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _progressCard(bool dark) {
+    final determinate = _moving && _moveTotal > 0;
+    final label = _moving
+        ? '$_progressLabel $_moveDone من $_moveTotal'
+        : (_status.isEmpty ? 'لحظة...' : _status);
+    return Material(
+      elevation: 6,
+      borderRadius: BorderRadius.circular(14),
+      color: dark ? kDarkSurface : Colors.white,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2.4),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: dark ? Colors.white : const Color(0xFF111827),
+                    ),
+                  ),
+                ),
+                if (determinate)
+                  Text(
+                    '${(_moveDone * 100 / _moveTotal).clamp(0, 100).round()}%',
+                    style: const TextStyle(fontSize: 12, color: kMuted),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: determinate
+                    ? (_moveDone / _moveTotal).clamp(0.0, 1.0)
+                    : null,
+                minHeight: 6,
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'متقفلش التطبيق لحد ما يخلص',
+              style: TextStyle(fontSize: 11, color: kMuted),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -5626,6 +6086,220 @@ class _ConvertPageState extends State<ConvertPage> {
               FilledButton(
                 onPressed: count == 0 ? null : () => Navigator.pop(context, true),
                 child: Text('حفظ $count'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- معاينة أسماء النسخ/النقل
+
+class CopyItem {
+  final String key;
+  final String original;
+  final String auto;
+  final String places;
+  String name;
+  String fitted;
+  bool selected = true;
+  CopyItem({
+    required this.key,
+    required this.original,
+    required this.auto,
+    required this.places,
+    String? fitted,
+  })  : name = auto,
+        fitted = fitted ?? auto;
+  bool get willShorten =>
+      name.trim().isNotEmpty && fitted.trim() != name.trim();
+}
+
+/// بتوري كل اسم هيتكتب إزاي في المكان الجديد (والتعديل على النسخة الجديدة بس).
+class CopyPreviewPage extends StatefulWidget {
+  final List<CopyItem> items;
+  final String title;
+  final String action;
+  final int? simSubId;
+  final bool exactFit;
+  final bool english;
+  const CopyPreviewPage({
+    super.key,
+    required this.items,
+    required this.title,
+    required this.action,
+    this.simSubId,
+    this.exactFit = false,
+    this.english = false,
+  });
+
+  @override
+  State<CopyPreviewPage> createState() => _CopyPreviewPageState();
+}
+
+class _CopyPreviewPageState extends State<CopyPreviewPage> {
+  final Map<String, Timer> _timers = {};
+
+  @override
+  void dispose() {
+    for (final t in _timers.values) {
+      t.cancel();
+    }
+    super.dispose();
+  }
+
+  void _edited(CopyItem item, String value) {
+    item.name = value;
+    final sub = widget.simSubId;
+    if (sub == null) {
+      item.fitted = value;
+      return;
+    }
+    _timers[item.key]?.cancel();
+    _timers[item.key] = Timer(const Duration(milliseconds: 450), () async {
+      final fit = await simFitNames(sub, [value]);
+      if (!mounted || item.name != value) return;
+      setState(() => item.fitted = fit.fitted.first);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.items;
+    final count = items.where((i) => i.selected).length;
+    final cut = items.where((i) => i.selected && i.willShorten).length;
+    final scheme = Theme.of(context).colorScheme;
+    final sim = widget.simSubId != null;
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.title)),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+            child: Text(
+              [
+                'عدّل أي اسم قبل ${widget.action == 'انقل' ? 'النقل' : 'النسخ'}؛ التعديل على النسخة الجديدة بس.',
+                if (widget.english) 'تصحيحاتك بتتحفظ والتحويل الجاي بيستخدمها.',
+                if (sim)
+                  'اللي باللون البرتقالي هيتقص على قد الشريحة. ده تقدير، والطول النهائي بتحدده الشريحة وقت الكتابة${widget.exactFit ? '' : ' (الشريحة مقالتش طولها)'}.',
+                'اللي مش معلّم عليه مش هيت${widget.action == 'انقل' ? 'نقل' : 'نسخ'}.',
+              ].join('\n'),
+              style: TextStyle(fontSize: 12, color: scheme.outline),
+            ),
+          ),
+          Row(
+            children: [
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: () => setState(() {
+                  for (final i in items) {
+                    i.selected = true;
+                  }
+                }),
+                child: const Text('علّم الكل'),
+              ),
+              TextButton(
+                onPressed: () => setState(() {
+                  for (final i in items) {
+                    i.selected = false;
+                  }
+                }),
+                child: const Text('شيل الكل'),
+              ),
+              const Spacer(),
+              if (cut > 0)
+                Padding(
+                  padding: const EdgeInsets.only(left: 12, right: 12),
+                  child: Text('هيتقص $cut',
+                      style: const TextStyle(
+                          color: Color(0xFFEA580C), fontWeight: FontWeight.w700)),
+                ),
+            ],
+          ),
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+              itemCount: items.length,
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final orange = sim && item.willShorten;
+                return Card(
+                  key: ValueKey(item.key),
+                  margin: const EdgeInsets.only(bottom: 6),
+                  shape: orange
+                      ? RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: const BorderSide(color: Color(0xFFEA580C)))
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 4, 10, 6),
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          value: item.selected,
+                          onChanged: (v) =>
+                              setState(() => item.selected = v ?? false),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                  item.original.isEmpty ? 'بدون اسم' : item.original,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 13, fontWeight: FontWeight.w600)),
+                              Text(item.places,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 10.5, color: scheme.outline)),
+                              TextFormField(
+                                initialValue: item.name,
+                                textDirection: hasArabic(item.name)
+                                    ? TextDirection.rtl
+                                    : TextDirection.ltr,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  hintText: sim ? 'فاضي = هيتكتب الرقم' : 'من غير اسم',
+                                ),
+                                onChanged: (v) => setState(() => _edited(item, v)),
+                              ),
+                              if (orange)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 3),
+                                  child: Text(
+                                    'هيتقص: ${item.fitted.isEmpty ? 'هيتكتب الرقم بس' : item.fitted}',
+                                    style: const TextStyle(
+                                        fontSize: 12, color: Color(0xFFEA580C)),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text('$count من ${items.length} معلّم',
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+              ),
+              FilledButton(
+                onPressed: count == 0 ? null : () => Navigator.pop(context, true),
+                child: Text('${widget.action} $count'),
               ),
             ],
           ),
