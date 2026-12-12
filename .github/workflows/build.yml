@@ -159,7 +159,7 @@ jobs:
                                   if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                                       mapOf("supported" to false, "legacy" to true, "files" to legacyFiles())
                                   } else {
-                                      mapOf("supported" to true, "legacy" to false, "files" to simAdnFiles())
+                                      mapOf("supported" to true, "legacy" to false, "files" to simAdnFilesAll())
                                   }
                               }
                               "simRead" -> {
@@ -200,6 +200,13 @@ jobs:
                       .setMethodCallHandler { call, result ->
                           when (call.method) {
                               "rawAccounts" -> bg(result) { rawAccounts() }
+                              "accountsReport" -> bg(result) { accountsReport() }
+                              "allRaws" -> bg(result) { allRaws() }
+                              "deleteContacts" -> {
+                                  val ids = (call.argument<List<Any?>>("ids") ?: emptyList())
+                                      .mapNotNull { it?.toString()?.toLongOrNull() }
+                                  bg(result) { deleteContactsVerified(ids) }
+                              }
                               "copyContact" -> {
                                   val id = (call.argument<Any>("contactId")?.toString() ?: "").toLongOrNull() ?: -1L
                                   val type = call.argument<String>("type")
@@ -416,6 +423,39 @@ jobs:
                   )
               }
 
+              // fix4: أندرويد 12+ بس شريحة مش ظاهرة في ElementaryFiles (حصل على vivo مع USIM)
+              // بنضيفها بالطريقة القديمة عشان أسماءها تتقري برضو.
+              private fun simAdnFilesAll(): List<Map<String, Any?>> {
+                  val out = ArrayList<Map<String, Any?>>()
+                  val seen = HashSet<Int>()
+                  try {
+                      for (f in simAdnFiles()) {
+                          out.add(f)
+                          seen.add((f["subscriptionId"] as? Int) ?: -1)
+                      }
+                  } catch (_: Throwable) {
+                  }
+                  try {
+                      for (it in simList()) {
+                          val sub = (it["subscriptionId"] as? Int) ?: continue
+                          if (sub in seen) continue
+                          out.add(
+                              mapOf(
+                                  "subscriptionId" to sub,
+                                  "slot" to it["slot"],
+                                  "maxRecords" to 0,
+                                  "recordCount" to 0,
+                                  "nameMax" to 0,
+                                  "phoneMax" to 0,
+                                  "legacy" to true,
+                              ),
+                          )
+                      }
+                  } catch (_: Throwable) {
+                  }
+                  return out
+              }
+
               // أندرويد أقدم من 12: نستخدم الشرايح النشطة ونكتب عن طريق content://icc/adn/subId/N
               private fun legacyFiles(): List<Map<String, Any?>> = simList().map {
                   mapOf(
@@ -464,35 +504,49 @@ jobs:
                                       )
                                   }
                               }
-                              return mapOf("ok" to true, "via" to "sim_records", "records" to records)
+                              // fix4: على بعض الموبايلات (vivo + USIM) الطريقة الجديدة بترجع 0 والشريحة مليانة،
+                              // فبنجرب الطريقة القديمة قبل ما نقول إنها فاضية.
+                              if (records.isNotEmpty()) {
+                                  return mapOf("ok" to true, "via" to "sim_records", "records" to records)
+                              }
+                              message = "SimRecords: 0"
+                          } else {
+                              message = "SimRecords query returned null"
                           }
-                          message = "SimRecords query returned null"
                       } catch (e: Throwable) {
                           message = err(e)
                       }
                   }
-                  for (uri in legacyUris(subId)) {
+                  var readOk = message == "SimRecords: 0"
+                  val readUris = ArrayList(legacyUris(subId))
+                  if (subId >= 0) readUris.add(Uri.parse("content://icc/pbr/subId/$subId"))
+                  for (uri in readUris) {
                       try {
                           val c = contentResolver.query(uri, null, null, null, null) ?: continue
+                          val before = records.size
                           c.use {
-                              val ni = it.getColumnIndex("name")
+                              var ni = it.getColumnIndex("name")
+                              if (ni < 0) ni = it.getColumnIndex("tag")
                               val nu = it.getColumnIndex("number")
-                              val id = it.getColumnIndex("_id")
                               while (it.moveToNext()) {
                                   records.add(
                                       mapOf(
-                                          "record" to (if (id >= 0) it.getInt(id) else -1),
+                                          // fix4: -1 = اتقرت بالطريقة القديمة، فالتعديل والمسح يمشوا بالاسم والرقم (icc)
+                                          // مش برقم سطر SimRecords اللي ممكن ميكونش ليه وجود.
+                                          "record" to -1,
                                           "name" to (if (ni >= 0) it.getString(ni) ?: "" else ""),
                                           "number" to (if (nu >= 0) it.getString(nu) ?: "" else ""),
                                       ),
                                   )
                               }
                           }
-                          return mapOf("ok" to true, "via" to "icc", "records" to records)
+                          readOk = true
+                          if (records.size > before) return mapOf("ok" to true, "via" to "icc:$uri", "records" to records)
                       } catch (e: Throwable) {
                           message = if (message.isEmpty()) err(e) else "$message | ${err(e)}"
                       }
                   }
+                  if (readOk) return mapOf("ok" to true, "via" to "empty", "message" to message, "records" to records)
                   return mapOf("ok" to false, "code" to "read_failed", "message" to message, "records" to records)
               }
 
@@ -613,7 +667,8 @@ jobs:
                   var number = cleanNumber(rawNumber)
                   if (number.isEmpty()) return res(false, "invalid_number", "الرقم فاضي بعد التنضيف")
                   val original = rawName.trim().ifEmpty { number }
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                  // fix4: لو الشريحة مش ظاهرة في SimPhonebook (vivo + USIM) نكتب بالطريقة القديمة.
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && efInfo(subId) != null) {
                       val ef = efInfo(subId)
                       val phoneMax = ef?.phoneMax ?: 0
                       if (phoneMax > 0 && number.length > phoneMax && number.startsWith("+20")) {
@@ -697,13 +752,22 @@ jobs:
                       }
                   }
                   var last = ""
+                  // fix4: بنجرب الرقم زي ما هو، وبعدين متنضف، وبعدين بصيغة 0 بدل +20.
+                  val numbers = LinkedHashSet<String>()
+                  numbers.add(number)
+                  val cleaned = cleanNumber(number)
+                  if (cleaned.isNotEmpty()) numbers.add(cleaned)
+                  if (cleaned.startsWith("+20")) numbers.add("0" + cleaned.substring(3))
+                  if (cleaned.startsWith("0") && cleaned.length == 11) numbers.add("+2$cleaned")
                   for (uri in legacyUris(subId)) {
-                      try {
-                          val n = contentResolver.delete(uri, "tag='${q(name)}' AND number='${q(number)}'", null)
-                          if (n > 0) return res(true, "ok", "")
-                          last = "الشريحة مسحتش السطر"
-                      } catch (e: Throwable) {
-                          last = err(e)
+                      for (num in numbers) {
+                          try {
+                              val n = contentResolver.delete(uri, "tag='${q(name)}' AND number='${q(num)}'", null)
+                              if (n > 0) return res(true, "ok", "")
+                              last = "الشريحة مسحتش السطر"
+                          } catch (e: Throwable) {
+                              last = err(e)
+                          }
                       }
                   }
                   return res(false, "rejected", last)
@@ -1198,6 +1262,158 @@ jobs:
                   } else {
                       Pair("${RawContacts.ACCOUNT_TYPE}=? AND ${RawContacts.ACCOUNT_NAME}=?", arrayOf(type, name))
                   }
+
+              private fun isSimAccountType(type: String?): Boolean {
+                  val t = (type ?: "").lowercase()
+                  return t.contains("sim") || t.contains("icc") || t.contains("ruim")
+              }
+
+              // fix4: تقرير بكل الحسابات زي ما أندرويد شايفها (نوع الحساب واسمه وعدد النسخ وكام فيها أرقام)،
+              // وعدد الجهات الظاهرة من غير أي نسخة نقدر نشوفها، وقراية كل شريحة.
+              private fun accountsReport(): Map<String, Any?> {
+                  val groups = LinkedHashMap<String, IntArray>()
+                  val labels = LinkedHashMap<String, Triple<String, String, String>>()
+                  val rawToKey = HashMap<Long, String>()
+                  val contactsWithRaw = HashSet<Long>()
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts._ID, RawContacts.CONTACT_ID, RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME, RawContacts.DATA_SET, RawContacts.DELETED),
+                      null, null, null,
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val type = c.getString(2) ?: ""
+                          val name = c.getString(3) ?: ""
+                          val set = c.getString(4) ?: ""
+                          val key = "$type|$name|$set"
+                          labels[key] = Triple(type, name, set)
+                          val g = groups.getOrPut(key) { IntArray(3) }
+                          if (c.getInt(5) != 0) { g[2]++; continue }
+                          g[0]++
+                          rawToKey[c.getLong(0)] = key
+                          contactsWithRaw.add(c.getLong(1))
+                      }
+                  }
+                  val withPhones = HashSet<Long>()
+                  contentResolver.query(
+                      Data.CONTENT_URI, arrayOf(Data.RAW_CONTACT_ID),
+                      "${Data.MIMETYPE}=?", arrayOf(CommonDataKinds.Phone.CONTENT_ITEM_TYPE), null,
+                  )?.use { c -> while (c.moveToNext()) withPhones.add(c.getLong(0)) }
+                  for ((raw, key) in rawToKey) if (raw in withPhones) groups[key]!![1]++
+                  var visible = 0
+                  var orphan = 0
+                  contentResolver.query(ContactsContract.Contacts.CONTENT_URI, arrayOf(ContactsContract.Contacts._ID), null, null, null)?.use { c ->
+                      while (c.moveToNext()) {
+                          visible++
+                          if (c.getLong(0) !in contactsWithRaw) orphan++
+                      }
+                  }
+                  val accounts = groups.map { (key, g) ->
+                      val l = labels[key]!!
+                      mapOf("type" to l.first, "name" to l.second, "dataSet" to l.third,
+                          "count" to g[0], "withPhones" to g[1], "deleted" to g[2])
+                  }
+                  val sims = ArrayList<Map<String, Any?>>()
+                  try {
+                      val efs = try { efInfos() } catch (_: Throwable) { emptyList() }
+                      for (it in simList()) {
+                          val sub = (it["subscriptionId"] as? Int) ?: -1
+                          val ef = efs.firstOrNull { e -> e.subId == sub }
+                          val r = try { simRead(sub) } catch (e: Throwable) { mapOf("ok" to false, "message" to err(e)) }
+                          sims.add(mapOf(
+                              "slot" to it["slot"], "subId" to sub,
+                              "displayName" to it["displayName"], "carrier" to it["carrierName"],
+                              "inSimPhonebook" to (ef != null),
+                              "efCount" to (ef?.recordCount ?: -1), "efMax" to (ef?.maxRecords ?: -1),
+                              "nameMax" to (ef?.nameMax ?: -1),
+                              "readOk" to r["ok"], "via" to r["via"], "message" to r["message"],
+                              "records" to ((r["records"] as? List<*>)?.size ?: 0),
+                          ))
+                      }
+                  } catch (e: Throwable) {
+                      sims.add(mapOf("error" to err(e)))
+                  }
+                  return mapOf("ok" to true, "accounts" to accounts, "contacts" to visible,
+                      "orphans" to orphan, "sims" to sims, "sdk" to Build.VERSION.SDK_INT,
+                      "maker" to Build.MANUFACTURER)
+              }
+
+              // fix4: كل النسخ العادية (مش تطبيقات) بأرقامها، عشان المكرر في «كل الأماكن» يشتغل نسخة نسخة.
+              private fun allRaws(): Map<String, Any?> {
+                  val raws = LinkedHashMap<Long, Array<String>>()
+                  val contactOf = HashMap<Long, Long>()
+                  contentResolver.query(
+                      RawContacts.CONTENT_URI,
+                      arrayOf(RawContacts._ID, RawContacts.CONTACT_ID, RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+                      "${RawContacts.DELETED}=0", null, null,
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val type = c.getString(2) ?: ""
+                          if (isAppType(type)) continue
+                          raws[c.getLong(0)] = arrayOf(type, c.getString(3) ?: "")
+                          contactOf[c.getLong(0)] = c.getLong(1)
+                      }
+                  }
+                  val names = HashMap<Long, String>()
+                  val phones = HashMap<Long, ArrayList<String>>()
+                  for (chunk in raws.keys.toList().chunked(400)) {
+                      contentResolver.query(
+                          Data.CONTENT_URI,
+                          arrayOf(Data.RAW_CONTACT_ID, Data.MIMETYPE, "data1"),
+                          "${Data.RAW_CONTACT_ID} IN (${chunk.joinToString(",")}) AND ${Data.MIMETYPE} IN (?,?)",
+                          arrayOf(CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE, CommonDataKinds.Phone.CONTENT_ITEM_TYPE),
+                          null,
+                      )?.use { c ->
+                          while (c.moveToNext()) {
+                              val id = c.getLong(0)
+                              val v = c.getString(2) ?: continue
+                              if (c.getString(1) == CommonDataKinds.Phone.CONTENT_ITEM_TYPE) {
+                                  phones.getOrPut(id) { ArrayList() }.add(v)
+                              } else if (v.isNotBlank()) {
+                                  names[id] = v.trim()
+                              }
+                          }
+                      }
+                  }
+                  val list = raws.map { (id, acc) ->
+                      mapOf(
+                          "rawId" to id.toString(),
+                          "contactId" to (contactOf[id] ?: -1L).toString(),
+                          "type" to acc[0],
+                          "accName" to acc[1],
+                          "sim" to isSimAccountType(acc[0]),
+                          "name" to (names[id] ?: ""),
+                          "phones" to (phones[id] ?: emptyList<String>()),
+                      )
+                  }
+                  return res(true, "ok", "", mapOf("raws" to list))
+              }
+
+              // fix4: مسح جهات اتصال مع التأكد إنها اتمسحت فعلًا. اللي فضل بيرجع باسمه ونوع حساباته
+              // (نسخ الشريحة اللي الموبايل عاملها مش بتتمسح من هنا، لازم من الشريحة نفسها).
+              private fun deleteContactsVerified(ids: List<Long>): Map<String, Any?> {
+                  val deleted = ArrayList<String>()
+                  val remaining = ArrayList<Map<String, Any?>>()
+                  for (id in ids) {
+                      try {
+                          contentResolver.delete(RawContacts.CONTENT_URI, "${RawContacts.CONTACT_ID}=?", arrayOf(id.toString()))
+                      } catch (_: Throwable) {
+                      }
+                      val types = ArrayList<String>()
+                      contentResolver.query(
+                          RawContacts.CONTENT_URI, arrayOf(RawContacts.ACCOUNT_TYPE),
+                          "${RawContacts.CONTACT_ID}=? AND ${RawContacts.DELETED}=0", arrayOf(id.toString()), null,
+                      )?.use { c -> while (c.moveToNext()) types.add(c.getString(0) ?: "") }
+                      var still = false
+                      contentResolver.query(
+                          ContactsContract.Contacts.CONTENT_URI, arrayOf(ContactsContract.Contacts._ID),
+                          "${ContactsContract.Contacts._ID}=?", arrayOf(id.toString()), null,
+                      )?.use { c -> still = c.count > 0 }
+                      if (!still && types.isEmpty()) deleted.add(id.toString())
+                      else remaining.add(mapOf("id" to id.toString(), "types" to types, "visible" to still))
+                  }
+                  return res(remaining.isEmpty(), if (remaining.isEmpty()) "ok" else "partial", "",
+                      mapOf("deleted" to deleted, "remaining" to remaining))
+              }
 
               // كل النسخ (RawContacts) اللي على حساب واحد بس، باسم النسخة نفسها وأرقامها.
               private fun rawInAccount(type: String, name: String): Map<String, Any?> {
