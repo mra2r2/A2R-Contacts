@@ -133,6 +133,9 @@ class CRow {
   final String accountName;
   final Uint8List? photo;
 
+  /// كل الأماكن اللي الجهة متسجلة عليها (زي «Google + SIM 1»)، من غير التطبيقات.
+  final String places;
+
   const CRow({
     required this.contactId,
     required this.name,
@@ -141,6 +144,7 @@ class CRow {
     required this.accountType,
     required this.accountName,
     this.photo,
+    this.places = '',
   });
 
   String get key => '$contactId|$number';
@@ -229,6 +233,20 @@ String accountLabelOf(String type, String name) {
   return name.isEmpty ? type : name;
 }
 
+/// بيجمع أماكن الجهة في سطر واحد «Google + SIM 1» (من غير التطبيقات زي واتساب).
+String placesLabelOf(List<(String, String)> accounts) {
+  final labels = <String>[];
+  for (final (type, name) in accounts) {
+    if (isAppAccountType(type)) continue;
+    final t = type.toLowerCase();
+    final label = t == 'com.google'
+        ? 'Google'
+        : (t.contains('sim') ? simLabel(name) : accountLabelOf(type, name));
+    if (!labels.contains(label)) labels.add(label);
+  }
+  return labels.join(' + ');
+}
+
 /// ترتيب الحسابات لما الجهة تكون على أكتر من حساب: Google ثم الجهاز ثم Exchange ثم الشريحة ثم التطبيقات.
 int accountPriority(String type) {
   if (type == 'com.google') return 0;
@@ -278,93 +296,98 @@ String? duplicateKey(String number) {
   return normalized;
 }
 
-/// بيجمع الأسماء المكررة: نفس الرقم المطبّع بالظبط، ومش نفس جهة الاتصال.
-List<List<CRow>> duplicateGroupsOf(List<CRow> rows) {
-  final byNumber = <String, List<CRow>>{};
-  for (final row in rows) {
-    final key = duplicateKey(row.number);
-    if (key == null) continue;
-    byNumber.putIfAbsent(key, () => []).add(row);
+/// نسخة واحدة في مراجعة المكرر: جهة على حساب واحد (RawContact) أو سطر على الشريحة.
+class DupCopy {
+  final String id; // rawId، أو sim:… للشريحة، أو contactId في وضع «كل الأماكن»
+  final String contactId;
+  final String name;
+  final List<String> numbers; // الأرقام زي ما هي
+  final String place;
+
+  const DupCopy({
+    required this.id,
+    required this.contactId,
+    required this.name,
+    required this.numbers,
+    required this.place,
+  });
+
+  bool get unnamed => name.trim().isEmpty || name == 'بدون اسم';
+
+  Set<String> get keys => {
+        for (final n in numbers)
+          if (duplicateKey(n) != null) duplicateKey(n)!,
+      };
+}
+
+/// ترتيب «أحسن نسخة»: الاسم الأطول والأكمل الأول، وبعدين اللي فيها أرقام أكتر، واللي من غير اسم في الآخر.
+int compareDupCopies(DupCopy a, DupCopy b) {
+  if (a.unnamed != b.unnamed) return a.unnamed ? 1 : -1;
+  final la = a.name.trim().runes.length;
+  final lb = b.name.trim().runes.length;
+  if (la != lb) return lb.compareTo(la);
+  final na = a.keys.length;
+  final nb = b.keys.length;
+  if (na != nb) return nb.compareTo(na);
+  return a.id.compareTo(b.id);
+}
+
+/// بيجمع المكرر: نفس الرقم المطبّع على أكتر من نسخة. كل نسخة بتظهر مرة واحدة بس في المجموعة
+/// (حتى لو الرقم متسجل عليها مرتين)، والأحسن (الاسم الأطول) أول واحدة.
+List<List<DupCopy>> dupGroupsOf(List<DupCopy> copies) {
+  final byNumber = <String, Map<String, DupCopy>>{};
+  for (final c in copies) {
+    for (final k in c.keys) {
+      byNumber.putIfAbsent(k, () => <String, DupCopy>{})[c.id] = c;
+    }
   }
-  final groups = <List<CRow>>[];
+  final groups = <List<DupCopy>>[];
+  final seen = <String>{};
   for (final entry in byNumber.entries) {
-    final contacts = entry.value.map((r) => r.contactId).toSet();
-    if (contacts.length < 2) continue;
-    final sorted = [...entry.value]
-      ..sort((a, b) {
-        final byRank = _rankOf(a.accountType).compareTo(_rankOf(b.accountType));
-        if (byRank != 0) return byRank;
-        final aUnnamed = a.name.trim().isEmpty || a.name == 'بدون اسم';
-        final bUnnamed = b.name.trim().isEmpty || b.name == 'بدون اسم';
-        if (aUnnamed != bUnnamed) return aUnnamed ? 1 : -1;
-        return a.name.compareTo(b.name);
-      });
+    if (entry.value.length < 2) continue;
+    final sorted = entry.value.values.toList()..sort(compareDupCopies);
+    // نفس النسخ بالظبط (جهة فيها رقمين مكررين) تظهر في مجموعة واحدة بس.
+    final sig = sorted.map((c) => c.id).join(',');
+    if (!seen.add(sig)) continue;
     groups.add(sorted);
   }
-  groups.sort((a, b) => a.first.number.compareTo(b.first.number));
+  groups.sort((a, b) => a.first.name.compareTo(b.first.name));
   return groups;
 }
 
-int _rankOf(String type) {
-  final t = type.toLowerCase();
-  if (t.contains('sim')) return 2;
-  if (t == 'com.google') return 0;
-  if (t.isEmpty) return 1;
-  return 1;
-}
-
-/// بيحدد الجهات اللي تتحذف: النسخة اللي مش مختارة «تفضل»، وبس لو كل أرقامها
-/// موجودة في جهة اتصال تانية مش هتتحذف. أي جهة فيها رقم مش موجود في مكان تاني متلمسش.
-Set<String> dedupeVictims(
-  List<CRow> rows,
-  List<List<CRow>> groups,
+/// اللي هيتشال: أي نسخة مش مختارة، بس لو كل أرقامها موجودة في نسخة هتفضل في نفس القايمة.
+Set<String> dupVictimsOf(
+  List<DupCopy> copies,
+  List<List<DupCopy>> groups,
   Map<int, String> keepByGroup,
 ) {
-  final numbersOf = <String, Set<String>>{};
-  for (final row in rows) {
-    final key = duplicateKey(row.number);
-    if (key == null) continue;
-    numbersOf.putIfAbsent(row.contactId, () => <String>{}).add(key);
-  }
   final protected = <String>{};
   final candidates = <String>{};
   for (var i = 0; i < groups.length; i++) {
-    final keepKey = keepByGroup[i];
     final group = groups[i];
-    final keepRow = group.firstWhere(
-      (r) => r.key == keepKey,
-      orElse: () => group.first,
-    );
-    protected.add(keepRow.contactId);
-    for (final row in group) {
-      if (row.contactId == keepRow.contactId) continue;
-      candidates.add(row.contactId);
+    final keep = keepByGroup[i] ?? group.first.id;
+    protected.add(keep);
+    for (final c in group) {
+      if (c.id != keep) candidates.add(c.id);
     }
   }
   candidates.removeAll(protected);
-
+  final byId = {for (final c in copies) c.id: c};
   var changed = true;
   while (changed) {
     changed = false;
     final survivors = <String, Set<String>>{};
-    for (final entry in numbersOf.entries) {
-      if (candidates.contains(entry.key)) continue;
-      for (final number in entry.value) {
-        survivors.putIfAbsent(number, () => <String>{}).add(entry.key);
+    for (final c in copies) {
+      if (candidates.contains(c.id)) continue;
+      for (final k in c.keys) {
+        survivors.putIfAbsent(k, () => <String>{}).add(c.id);
       }
     }
-    for (final contact in [...candidates]) {
-      final numbers = numbersOf[contact] ?? const <String>{};
-      var safe = numbers.isNotEmpty;
-      for (final number in numbers) {
-        final others = survivors[number] ?? const <String>{};
-        if (others.isEmpty) {
-          safe = false;
-          break;
-        }
-      }
+    for (final id in [...candidates]) {
+      final keys = byId[id]?.keys ?? const <String>{};
+      final safe = keys.isNotEmpty && keys.every((k) => (survivors[k] ?? const {}).isNotEmpty);
       if (!safe) {
-        candidates.remove(contact);
+        candidates.remove(id);
         changed = true;
       }
     }
@@ -381,6 +404,7 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
     final name = ((map['displayName'] as String?) ?? '').trim();
     final accounts = ((map['metadata'] as Map?)?['accounts'] as List?) ?? const [];
     String label = 'الجهاز';
+    String places = '';
     String type = '';
     String accName = '';
     if (accounts.isNotEmpty) {
@@ -391,6 +415,10 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
       type = (a['type'] as String?) ?? '';
       accName = (a['name'] as String?) ?? '';
       label = accountLabelOf(type, accName);
+      places = placesLabelOf([
+        for (final x in sortedAccounts)
+          (((x as Map)['type'] as String?) ?? '', (x['name'] as String?) ?? ''),
+      ]);
     }
     final phones = (map['phones'] as List?) ?? const [];
     Uint8List? photo;
@@ -412,6 +440,7 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
         accountType: type,
         accountName: accName,
         photo: photo,
+        places: places,
       ));
       continue;
     }
@@ -425,6 +454,7 @@ List<CRow> buildRowsFromJson(List<dynamic> raw) {
         accountType: type,
         accountName: accName,
         photo: photo,
+        places: places,
       ));
     }
   }
@@ -800,6 +830,16 @@ Future<List<Target>> loadTargets({bool sims = false}) async {
   return list;
 }
 
+/// اختيار مكان: حساب/شريحة واحدة، أو «كل الأماكن».
+class PlaceChoice {
+  final Target? target;
+  final bool all;
+  const PlaceChoice(Target this.target) : all = false;
+  const PlaceChoice.all()
+      : target = null,
+        all = true;
+}
+
 /// المكان الافتراضي للإضافة: الحساب الافتراضي للجهاز لو مسموح، وإلا Google، وإلا الجهاز.
 Future<Target?> defaultTarget(List<Target> targets) async {
   final accounts = targets.where((t) => !t.sim).toList();
@@ -1042,7 +1082,7 @@ class _HomePageState extends State<HomePage> {
   bool _loading = false;
   bool _loadedOnce = false;
   String _status = '';
-  List<CRow> _lastDeleted = [];
+  String _undoWhat = 'اتحذف';
   UpdateInfo? _update;
   String? _lastBackup;
   bool _busy = false;
@@ -1937,7 +1977,8 @@ class _HomePageState extends State<HomePage> {
         return;
       }
       await file.writeAsString(jsonEncode({
-        'count': _lastDeleted.length,
+        'count': _undoCount,
+        'what': _undoWhat,
         'backup': _lastBackup,
         'plan': _undoPlan,
       }));
@@ -1961,6 +2002,7 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _undoPlan = plan;
         _undoCount = (map['count'] as num?)?.toInt() ?? plan.length;
+        _undoWhat = (map['what'] as String?) ?? 'اتحذف';
         _lastBackup = map['backup'] as String?;
       });
     } catch (_) {}
@@ -2059,9 +2101,9 @@ class _HomePageState extends State<HomePage> {
     }
     if (!mounted) return;
     setState(() {
-      _lastDeleted = rows;
       _undoPlan = plan;
       _undoCount = rows.length;
+      _undoWhat = 'اتحذف';
       _lastBackup = backup;
       _selected.clear();
       _busy = false;
@@ -2125,6 +2167,27 @@ class _HomePageState extends State<HomePage> {
             final res = _asMap(await kContactsChannel
                 .invokeMethod('addPhones', {'rows': item['rows']}));
             if (res['ok'] != true) throw '${res['message']}';
+          case 'raw':
+            final res = _asMap(await kContactsChannel
+                .invokeMethod('restoreRaws', {'items': item['items']}));
+            if (res['ok'] != true) throw '${res['message']}';
+          case 'names':
+            final res = _asMap(await kContactsChannel
+                .invokeMethod('restoreNames', {'items': item['items']}));
+            if (res['ok'] != true) throw '${res['message']}';
+          case 'simname':
+            final res = await simUpdateRecord(
+              (item['subId'] as num?)?.toInt() ?? -1,
+              (item['record'] as num?)?.toInt() ?? -1,
+              (item['newName'] as String?) ?? '',
+              (item['number'] as String?) ?? '',
+              (item['oldName'] as String?) ?? '',
+              (item['number'] as String?) ?? '',
+            );
+            if (res['ok'] != true) {
+              throw '${simReason('${res['code']}')}: ${res['message']}';
+            }
+            _simDirty = true;
           case 'sim':
             final res = await simCopyRecord(
               (item['subId'] as num?)?.toInt() ?? -1,
@@ -2146,7 +2209,6 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     setState(() {
       _busy = false;
-      _lastDeleted = [];
       _undoPlan = [];
       _undoCount = 0;
       _status = 'رجع $restored${failed > 0 ? ' · فشل $failed' : ''}';
@@ -2163,29 +2225,150 @@ class _HomePageState extends State<HomePage> {
     await _load(showSpinner: false);
   }
 
+  /// اختيار مكان واحد (حساب Google معيّن / الجهاز / Exchange / SIM 1 / SIM 2)،
+  /// وممكن «كل الأماكن». حسابات التطبيقات (واتساب وغيره) مش بتظهر أبدًا.
+  Future<PlaceChoice?> _pickPlace(String title, {String? allLabel}) async {
+    setState(() => _status = 'بيجهز الأماكن...');
+    var targets = <Target>[];
+    try {
+      targets = await loadTargets(sims: true);
+    } catch (e, s) {
+      unawaited(logError('pickPlace: $e', s));
+    }
+    if (!mounted) return null;
+    setState(() => _status = '');
+    final simRows = _simRows ?? const <CRow>[];
+    int countOf(Target t) => t.sim
+        ? simRows.where((r) => simRowSub(r.contactId) == t.subId).length
+        : t.count;
+    return showDialog<PlaceChoice>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text(title),
+        children: [
+          for (final t in targets)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, PlaceChoice(t)),
+              child: Row(
+                children: [
+                  Icon(t.sim ? Icons.sim_card_outlined : Icons.folder_outlined,
+                      size: 18, color: kBlue),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(t.label)),
+                  if (countOf(t) > 0)
+                    Text('${countOf(t)}',
+                        style: const TextStyle(fontSize: 12, color: kMuted)),
+                ],
+              ),
+            ),
+          if (allLabel != null)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, const PlaceChoice.all()),
+              child: Row(
+                children: [
+                  const Icon(Icons.layers_outlined, size: 18, color: kMuted),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(allLabel)),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// النسخ اللي في المكان ده بس (كل نسخة = RawContact على الحساب، أو سطر شريحة).
+  Future<List<DupCopy>> _copiesIn(PlaceChoice choice) async {
+    if (choice.all) {
+      final byContact = <String, List<CRow>>{};
+      for (final r in _all) {
+        byContact.putIfAbsent(r.contactId, () => []).add(r);
+      }
+      return [
+        for (final e in byContact.entries)
+          DupCopy(
+            id: e.key,
+            contactId: e.key,
+            name: e.value.first.name,
+            numbers: [for (final r in e.value) if (r.number.isNotEmpty) r.number],
+            place: e.value.first.places.contains('+')
+                ? e.value.first.places
+                : e.value.first.accountLabel,
+          ),
+      ];
+    }
+    final t = choice.target!;
+    if (t.sim) {
+      return [
+        for (final r in _simRows ?? const <CRow>[])
+          if (simRowSub(r.contactId) == t.subId)
+            DupCopy(
+              id: r.contactId,
+              contactId: r.contactId,
+              name: r.name,
+              numbers: [r.number],
+              place: t.label,
+            ),
+      ];
+    }
+    final res = _asMap(await kContactsChannel
+        .invokeMethod('rawInAccount', {'type': t.type, 'name': t.name}));
+    if (res['ok'] != true) throw '${res['message']}';
+    return [
+      for (final m in (res['raws'] as List? ?? const []).whereType<Map>())
+        DupCopy(
+          id: '${m['rawId']}',
+          contactId: '${m['contactId']}',
+          name: (m['name'] as String?) ?? '',
+          numbers: [
+            for (final n in (m['phones'] as List? ?? const []))
+              if ('$n'.trim().isNotEmpty) '$n',
+          ],
+          place: t.label,
+        ),
+    ];
+  }
+
   Future<void> _reviewDuplicates() async {
-    final groups = duplicateGroupsOf(_all);
-    if (groups.isEmpty) {
-      setState(() => _status = 'مفيش أرقام مكررة.');
+    final choice = await _pickPlace('المكرر في أنهي مكان؟',
+        allLabel: 'كل الأماكن مع بعض');
+    if (choice == null || !mounted) return;
+    final place = choice.all ? 'كل الأماكن' : choice.target!.label;
+    setState(() => _status = 'بيدور على المكرر في «$place»...');
+    List<DupCopy> copies;
+    try {
+      copies = await _copiesIn(choice);
+    } catch (e, s) {
+      unawaited(logError('dupes: $e', s));
+      if (!mounted) return;
+      setState(() => _status = 'مش قادر يقرا «$place»: $e');
       return;
     }
+    final groups = dupGroupsOf(copies);
+    if (!mounted) return;
+    if (groups.isEmpty) {
+      setState(() => _status = 'مفيش أرقام مكررة في «$place».');
+      return;
+    }
+    setState(() => _status = '');
     final victims = await Navigator.push<Set<String>>(
       context,
       MaterialPageRoute(
-        builder: (_) => DedupePage(rows: _all, groups: groups, dark: _dark),
+        builder: (_) => DedupePage(
+            copies: copies, groups: groups, dark: _dark, place: place),
       ),
     );
     if (victims == null || victims.isEmpty || !mounted) return;
-    final rows = _all.where((r) => victims.contains(r.contactId)).toList();
-    final contacts = victims.length;
+    final count = victims.length;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('حذف $contacts جهة اتصال'),
+        title: Text('حذف $count نسخة'),
         content: Text(
-            'هيتحذف $contacts جهة اتصال ($contacts من الأسماء المكررة).\n'
-            'النسخة اللي اخترت إنها تفضل مش هتتلمس.\n'
-            'هتتعمل نسخة vCard قبل الحذف، وتقدر ترجعهم من «استرجاع من النسخة الاحتياطية».'),
+            'هيتحذف $count نسخة مكررة من «$place» بس.\n'
+            'النسخة اللي اخترت إنها تفضل مش هتتلمس'
+            '${choice.all ? '' : '، والأماكن التانية مش هتتلمس'}.\n'
+            'هتتعمل نسخة vCard قبل الحذف، وتقدر ترجعهم بـ «تراجع».'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -2193,13 +2376,338 @@ class _HomePageState extends State<HomePage> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
-            child: Text('احذف $contacts',
-                style: const TextStyle(color: kRed)),
+            child: Text('احذف $count', style: const TextStyle(color: kRed)),
           ),
         ],
       ),
     );
-    if (ok == true) await _doDelete(rows);
+    if (ok != true || !mounted) return;
+    if (choice.all || choice.target!.sim) {
+      await _doDelete(_all.where((r) => victims.contains(r.contactId)).toList());
+      return;
+    }
+    await _deleteRawCopies(choice.target!, victims, copies);
+  }
+
+  /// بيمسح نسخ حساب واحد بس (RawContacts)، بعد نسخة vCard، ومعاه تراجع بيرجعها لنفس الحساب.
+  Future<void> _deleteRawCopies(
+      Target target, Set<String> rawIds, List<DupCopy> copies) async {
+    final contactIds = {
+      for (final c in copies)
+        if (rawIds.contains(c.id)) c.contactId,
+    };
+    final rows = _all.where((r) => contactIds.contains(r.contactId)).toList();
+    setState(() {
+      _busy = true;
+      _status = 'بيعمل نسخة وبيمسح...';
+    });
+    final backup = await _saveBackup(rows);
+    if (backup == null) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _status = 'مفيش حاجة اتمسحت: مش قادر أعمل النسخة الاحتياطية.';
+      });
+      return;
+    }
+    Map<String, dynamic> res;
+    try {
+      res = _asMap(await kContactsChannel.invokeMethod('deleteRaws', {
+        'type': target.type,
+        'name': target.name,
+        'rawIds': rawIds.toList(),
+      }));
+    } catch (e) {
+      res = {'ok': false, 'message': '$e', 'deleted': 0, 'items': []};
+    }
+    final deleted = (res['deleted'] as num?)?.toInt() ?? 0;
+    final items = (res['items'] as List?) ?? const [];
+    if (res['ok'] != true) {
+      unawaited(logError('deleteRaws: ${res['message']}', null));
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (items.isNotEmpty) {
+        _undoPlan = [
+          {'kind': 'raw', 'items': items},
+        ];
+        _undoCount = deleted;
+        _undoWhat = 'اتحذف من «${target.label}»';
+        _lastBackup = backup;
+      }
+      _status = 'اتحذف $deleted نسخة من «${target.label}»'
+          '${deleted < rawIds.length ? ' · فشل ${rawIds.length - deleted}' : ''}'
+          ' · النسخة: $backup';
+    });
+    await _saveUndo();
+    if (res['ok'] != true) {
+      await _resultDialog('الحذف مكملش كله', [
+        'اتحذف $deleted من ${rawIds.length}',
+        'السبب: ${res['message']}',
+      ]);
+    }
+    await _load(showSpinner: false);
+  }
+
+  // -------------------------------------------------------- تحويل للإنجليزي
+
+  ConvItem _simConvItem(CRow r, Map<String, String> ov, String place) => ConvItem(
+        key: r.contactId,
+        contactId: r.contactId,
+        arabic: r.name,
+        auto: toEnglishName(r.name, overrides: ov),
+        places: place,
+        rawIds: const [],
+        simRow: r,
+      );
+
+  /// نسخ الجهات على الأماكن المسموحة (Google/الجهاز/Exchange) — من غير تطبيقات.
+  Future<Map<String, List<String>>> _rawsFor(Iterable<String> contactIds) async {
+    final ids = contactIds.where((id) => !isSimRowId(id)).toList();
+    final out = <String, List<String>>{};
+    if (ids.isEmpty) return out;
+    final res = _asMap(await kContactsChannel
+        .invokeMethod('rawsForContacts', {'contactIds': ids}));
+    for (final m in (res['raws'] as List? ?? const []).whereType<Map>()) {
+      out.putIfAbsent('${m['contactId']}', () => []).add('${m['rawId']}');
+    }
+    return out;
+  }
+
+  Future<void> _convertSelected() async {
+    final rows = _selectedRows.where((r) => hasArabic(r.name)).toList();
+    if (rows.isEmpty) {
+      setState(() => _status = 'مفيش أسماء عربي في اللي معلّم عليه.');
+      return;
+    }
+    setState(() => _status = 'بيجهز التحويل...');
+    final ov = await loadTranslitOverrides();
+    final items = <ConvItem>[];
+    try {
+      final raws = await _rawsFor(rows.map((r) => r.contactId));
+      final seen = <String>{};
+      for (final r in rows) {
+        if (!seen.add(r.contactId)) continue;
+        if (isSimRowId(r.contactId)) {
+          items.add(_simConvItem(r, ov, r.accountLabel));
+          continue;
+        }
+        final ids = raws[r.contactId] ?? const <String>[];
+        if (ids.isEmpty) continue; // موجودة في تطبيق بس
+        items.add(ConvItem(
+          key: r.contactId,
+          contactId: r.contactId,
+          arabic: r.name,
+          auto: toEnglishName(r.name, overrides: ov),
+          places: r.places.isNotEmpty ? r.places : r.accountLabel,
+          rawIds: ids,
+        ));
+      }
+    } catch (e, s) {
+      unawaited(logError('convert: $e', s));
+    }
+    await _openConvert(items, 'المعلّم عليهم', ov);
+  }
+
+  Future<void> _convertPlace() async {
+    final choice = await _pickPlace('تحويل الأسامي في أنهي مكان؟',
+        allLabel: 'كل الأماكن');
+    if (choice == null || !mounted) return;
+    final place = choice.all ? 'كل الأماكن' : choice.target!.label;
+    setState(() => _status = 'بيجهز أسامي «$place»...');
+    final ov = await loadTranslitOverrides();
+    final items = <ConvItem>[];
+    try {
+      if (choice.all) {
+        final byContact = <String, CRow>{};
+        for (final r in _all) {
+          if (hasArabic(r.name)) byContact.putIfAbsent(r.contactId, () => r);
+        }
+        final raws = await _rawsFor(byContact.keys);
+        for (final r in byContact.values) {
+          if (isSimRowId(r.contactId)) {
+            items.add(_simConvItem(r, ov, r.accountLabel));
+            continue;
+          }
+          final ids = raws[r.contactId] ?? const <String>[];
+          if (ids.isEmpty) continue;
+          items.add(ConvItem(
+            key: r.contactId,
+            contactId: r.contactId,
+            arabic: r.name,
+            auto: toEnglishName(r.name, overrides: ov),
+            places: r.places.isNotEmpty ? r.places : r.accountLabel,
+            rawIds: ids,
+          ));
+        }
+      } else if (choice.target!.sim) {
+        for (final r in _simRows ?? const <CRow>[]) {
+          if (simRowSub(r.contactId) == choice.target!.subId && hasArabic(r.name)) {
+            items.add(_simConvItem(r, ov, choice.target!.label));
+          }
+        }
+      } else {
+        for (final c in await _copiesIn(choice)) {
+          if (!hasArabic(c.name)) continue;
+          items.add(ConvItem(
+            key: c.id,
+            contactId: c.contactId,
+            arabic: c.name,
+            auto: toEnglishName(c.name, overrides: ov),
+            places: place,
+            rawIds: [c.id],
+          ));
+        }
+      }
+    } catch (e, s) {
+      unawaited(logError('convert place: $e', s));
+      if (!mounted) return;
+      setState(() => _status = 'مش قادر يقرا «$place»: $e');
+      return;
+    }
+    items.sort((a, b) => a.arabic.compareTo(b.arabic));
+    await _openConvert(items, place, ov);
+  }
+
+  Future<void> _openConvert(
+      List<ConvItem> items, String place, Map<String, String> ov) async {
+    if (!mounted) return;
+    if (items.isEmpty) {
+      setState(() => _status = 'مفيش أسماء عربي تتحول في «$place».');
+      return;
+    }
+    setState(() => _status = '');
+    final ok = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ConvertPage(items: items, place: place, dark: _dark),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _applyConversion(items.where((i) => i.selected).toList(), ov);
+  }
+
+  Future<void> _applyConversion(
+      List<ConvItem> picked, Map<String, String> ov) async {
+    final items = picked
+        .where((i) => i.english.trim().isNotEmpty && i.english.trim() != i.arabic.trim())
+        .toList();
+    if (items.isEmpty) return;
+    // نحفظ تصحيحات أحمد عشان التحويل الجاي يستخدمها.
+    var learned = false;
+    for (final i in items) {
+      final m = learnCorrections(i.arabic, i.auto, i.english);
+      if (m.isNotEmpty) {
+        ov.addAll(m);
+        learned = true;
+      }
+    }
+    if (learned) await saveTranslitOverrides(ov);
+    final ids = {for (final i in items) i.contactId};
+    final rows = _all.where((r) => ids.contains(r.contactId)).toList();
+    setState(() {
+      _busy = true;
+      _status = 'بيعمل نسخة...';
+    });
+    final backup = await _saveBackup(rows);
+    if (backup == null) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _status = 'مفيش حاجة اتغيرت: مش قادر أعمل النسخة الاحتياطية.';
+      });
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _moving = true;
+      _progressLabel = 'بيحوّل للإنجليزي';
+      _moveDone = 0;
+      _moveTotal = items.length;
+    });
+    final plan = <Map<String, dynamic>>[];
+    var done = 0;
+    var failed = 0;
+    var touchedSim = false;
+    final reasons = <String>{};
+    final rawItems = items.where((i) => i.simRow == null).toList();
+    for (var k = 0; k < rawItems.length; k += 40) {
+      final chunk = rawItems.sublist(k, (k + 40).clamp(0, rawItems.length));
+      Map<String, dynamic> res;
+      try {
+        res = _asMap(await kContactsChannel.invokeMethod('renameRaws', {
+          'items': [
+            for (final i in chunk)
+              for (final id in i.rawIds) {'rawId': id, 'name': i.english.trim()},
+          ],
+        }));
+      } catch (e) {
+        res = {'ok': false, 'message': '$e', 'done': []};
+      }
+      final doneRaws = (res['done'] as List?) ?? const [];
+      if (doneRaws.isNotEmpty) plan.add({'kind': 'names', 'items': doneRaws});
+      final okIds = {for (final d in doneRaws.whereType<Map>()) '${d['rawId']}'};
+      for (final i in chunk) {
+        if (i.rawIds.any(okIds.contains)) {
+          done++;
+        } else {
+          failed++;
+        }
+      }
+      if (res['ok'] != true) {
+        reasons.add('${res['message']}');
+        unawaited(logError('renameRaws: ${res['message']}', null));
+      }
+      if (!mounted) return;
+      setState(() => _moveDone = done + failed);
+    }
+    for (final i in items.where((i) => i.simRow != null)) {
+      final r = i.simRow!;
+      touchedSim = true;
+      final res = await simUpdateRecord(simRowSub(r.contactId),
+          simRowRecord(r.contactId), r.name, r.number, i.english.trim(), r.number);
+      if (res['ok'] == true) {
+        done++;
+        plan.add({
+          'kind': 'simname',
+          'subId': simRowSub(r.contactId),
+          'record': simRowRecord(r.contactId),
+          'newName': '${res['name'] ?? i.english.trim()}',
+          'oldName': r.name,
+          'number': r.number,
+        });
+      } else {
+        failed++;
+        reasons.add('${simReason('${res['code']}')}: ${res['message']}');
+      }
+      if (!mounted) return;
+      setState(() => _moveDone = done + failed);
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _moving = false;
+      _progressLabel = 'بينقل';
+      _selected.clear();
+      if (touchedSim) _simDirty = true;
+      if (plan.isNotEmpty) {
+        _undoPlan = plan;
+        _undoCount = done;
+        _undoWhat = 'اتحوّل للإنجليزي';
+        _lastBackup = backup;
+      }
+      _status = 'اتحوّل $done اسم${failed > 0 ? ' · فشل $failed' : ''} · النسخة: $backup';
+    });
+    await _saveUndo();
+    if (failed > 0) {
+      await _resultDialog('التحويل مكملش كله', [
+        'اتحوّل $done',
+        'فشل $failed',
+        'السبب: ${reasons.take(3).join(' / ')}',
+      ]);
+    }
+    await _load(showSpinner: false);
   }
 
   // -------------------------------------------------------- خيارات السطر
@@ -2553,6 +3061,7 @@ class _HomePageState extends State<HomePage> {
       context: context,
       builder: (context) {
         var pick = 0;
+        var english = false;
         return StatefulBuilder(
           builder: (context, setDialog) {
             final target = info.files[pick];
@@ -2593,6 +3102,16 @@ class _HomePageState extends State<HomePage> {
                         style: TextStyle(fontSize: 12.5, color: scheme.outline),
                       ),
                     ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: english,
+                      onChanged: (v) => setDialog(() => english = v),
+                      title: const Text('اكتب الأسماء بالإنجليزي على الشريحة',
+                          style: TextStyle(fontSize: 13.5)),
+                      subtitle: const Text(
+                          'على الشريحة بس، والاسم الأصلي زي ما هو. الإنجليزي بيدخل فيه حروف أكتر.',
+                          style: TextStyle(fontSize: 11.5)),
+                    ),
                   ],
                 ),
               ),
@@ -2602,7 +3121,8 @@ class _HomePageState extends State<HomePage> {
                   child: const Text('إلغاء'),
                 ),
                 TextButton(
-                  onPressed: () => Navigator.pop(context, target),
+                  onPressed: () => Navigator.pop(
+                      context, {...target, 'english': english}),
                   child: const Text('انسخ'),
                 ),
               ],
@@ -2614,13 +3134,16 @@ class _HomePageState extends State<HomePage> {
     if (picked == null || !mounted) return;
     final slot = ((picked['slot'] as num?)?.toInt() ?? 0) + 1;
     final subscriptionId = (picked['subscriptionId'] as num?)?.toInt() ?? -1;
-    await _runSimCopy(rows, subscriptionId, 'SIM $slot');
+    await _runSimCopy(rows, subscriptionId, 'SIM $slot',
+        english: picked['english'] == true);
   }
 
   /// بينسخ (أو بينقل) الأرقام على الشريحة واحد واحد، والتقدم ظاهر،
   /// وفي الآخر نافذة فيها اتعمل كام وفشل كام وليه.
   Future<void> _runSimCopy(List<CRow> rows, int subscriptionId, String label,
-      {bool move = false}) async {
+      {bool move = false, bool english = false}) async {
+    final overrides =
+        english ? await loadTranslitOverrides() : const <String, String>{};
     String? backup;
     if (move) {
       setState(() => _status = 'بيعمل نسخة...');
@@ -2649,7 +3172,10 @@ class _HomePageState extends State<HomePage> {
     final reasons = <String, int>{};
     final copied = <CRow>[];
     for (final row in rows) {
-      final name = _unnamed(row) ? '' : row.name.trim();
+      var name = _unnamed(row) ? '' : row.name.trim();
+      if (english && name.isNotEmpty) {
+        name = toEnglishName(name, overrides: overrides);
+      }
       final res = await simCopyRecord(subscriptionId, name, row.number.trim());
       final code = '${res['code']}';
       if (res['ok'] == true) {
@@ -2959,6 +3485,10 @@ class _HomePageState extends State<HomePage> {
             child: const Text('مراجعة المكرر'),
           ),
           SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 8),
+            child: const Text('تحويل كل الأسامي للإنجليزي'),
+          ),
+          SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 3),
             child: const Text('ترتيب وتجميع'),
           ),
@@ -2990,6 +3520,8 @@ class _HomePageState extends State<HomePage> {
         await _openNamesFile();
       case 7:
         await _saveNamesFile();
+      case 8:
+        await _convertPlace();
     }
   }
 
@@ -3170,7 +3702,7 @@ class _HomePageState extends State<HomePage> {
         borderRadius: BorderRadius.circular(8),
       ),
       child: Text(
-        row.accountLabel,
+        row.places.contains('+') ? row.places : row.accountLabel,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
@@ -3215,6 +3747,7 @@ class _HomePageState extends State<HomePage> {
       accountType: row.accountType,
       accountName: row.accountName,
       photo: row.photo,
+      places: row.places,
     );
   }
 
@@ -3621,6 +4154,17 @@ class _HomePageState extends State<HomePage> {
                         ),
                       if (!_moving)
                         TextButton(
+                          onPressed: _busy ? null : _convertSelected,
+                          child: Text(
+                            'للإنجليزي',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: dark ? kBlueLight : kBlue,
+                            ),
+                          ),
+                        ),
+                      if (!_moving)
+                        TextButton(
                           onPressed: () => setState(() => _selected.clear()),
                           child: const Text('إلغاء'),
                         ),
@@ -3689,7 +4233,7 @@ class _HomePageState extends State<HomePage> {
                 children: [
                   Expanded(
                     child: Text(
-                      'اتحذف $_undoCount',
+                      '$_undoWhat $_undoCount',
                       style: TextStyle(
                         fontSize: 13,
                         color: dark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
@@ -4455,7 +4999,9 @@ class _EditContactPageState extends State<EditContactPage> {
                         Expanded(
                           child: Text(
                             _target == null
-                                ? widget.row.accountLabel
+                                ? (widget.row.places.contains('+')
+                                    ? 'متسجلة على: ${widget.row.places}'
+                                    : widget.row.accountLabel)
                                 : _target!.label,
                             style: const TextStyle(fontSize: 13.5),
                           ),
@@ -4677,15 +5223,17 @@ class UpdateBanner extends StatelessWidget {
 // ---------------------------------------------------------------- مراجعة المكرر
 
 class DedupePage extends StatefulWidget {
-  final List<CRow> rows;
-  final List<List<CRow>> groups;
+  final List<DupCopy> copies;
+  final List<List<DupCopy>> groups;
   final bool dark;
+  final String place;
 
   const DedupePage({
     super.key,
-    required this.rows,
+    required this.copies,
     required this.groups,
     required this.dark,
+    required this.place,
   });
 
   @override
@@ -4699,19 +5247,19 @@ class _DedupePageState extends State<DedupePage> {
   void initState() {
     super.initState();
     for (var i = 0; i < widget.groups.length; i++) {
-      _keep[i] = widget.groups[i].first.key;
+      _keep[i] = widget.groups[i].first.id;
     }
   }
 
   Set<String> get _victims =>
-      dedupeVictims(widget.rows, widget.groups, _keep);
+      dupVictimsOf(widget.copies, widget.groups, _keep);
 
   @override
   Widget build(BuildContext context) {
     final dark = widget.dark;
     final victims = _victims;
     return Scaffold(
-      appBar: AppBar(title: const Text('مراجعة المكرر')),
+      appBar: AppBar(title: Text('مراجعة المكرر · ${widget.place}')),
       body: ListView.builder(
         padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
         itemCount: widget.groups.length + 1,
@@ -4720,8 +5268,9 @@ class _DedupePageState extends State<DedupePage> {
             return Padding(
               padding: const EdgeInsets.fromLTRB(4, 4, 4, 10),
               child: Text(
-                'دوس على النسخة اللي عايزها تفضل في كل مجموعة. '
-                'اللي تحتها هيتشال. أي نسخة فيها رقم مش موجود في مكان تاني مش هتتشال.',
+                'المكرر جوه «${widget.place}» بس، والأماكن التانية متتلمسش. '
+                'اختارنا الاسم الأطول عشان يفضل؛ دوس على أي نسخة لو عايز غيرها. '
+                'أي نسخة فيها رقم مش موجود في نسخة تانية هنا مش هتتشال.',
                 style: TextStyle(
                   fontSize: 12,
                   color: dark ? const Color(0xFF9CA3AF) : kMuted,
@@ -4746,7 +5295,7 @@ class _DedupePageState extends State<DedupePage> {
           children: [
             Expanded(
               child: Text(
-                '${widget.groups.length} رقم مكرر · هيتحذف ${victims.length}',
+                '${widget.groups.length} مجموعة · هيتحذف ${victims.length}',
                 style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w700,
@@ -4772,7 +5321,13 @@ class _DedupePageState extends State<DedupePage> {
 
   Widget _groupCard(int index, bool dark, Set<String> victims) {
     final group = widget.groups[index];
-    final keepKey = _keep[index] ?? group.first.key;
+    final keepKey = _keep[index] ?? group.first.id;
+    final shared = group
+        .map((c) => c.keys)
+        .reduce((a, b) => a.intersection(b));
+    final shownNumber = group.first.numbers.firstWhere(
+        (n) => shared.contains(duplicateKey(n)),
+        orElse: () => group.first.numbers.isEmpty ? '' : group.first.numbers.first);
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
@@ -4790,7 +5345,7 @@ class _DedupePageState extends State<DedupePage> {
             children: [
               Expanded(
                 child: Text(
-                  'رقم مكرر · ${group.first.number}',
+                  'رقم مكرر · $shownNumber',
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
@@ -4812,22 +5367,23 @@ class _DedupePageState extends State<DedupePage> {
   }
 
   Widget _copyRow(
-    CRow row,
+    DupCopy row,
     String keepKey,
     int index,
     bool dark,
     Set<String> victims,
   ) {
-    final selected = row.key == keepKey;
-    final willDelete = victims.contains(row.contactId);
+    final selected = row.id == keepKey;
+    final willDelete = victims.contains(row.id);
     final green = dark ? const Color(0xFF86EFAC) : const Color(0xFF15803D);
     final red = dark ? const Color(0xFFFCA5A5) : kRed;
     final muted = dark ? const Color(0xFF9CA3AF) : kMuted;
     final label = selected ? 'هيفضل' : (willDelete ? 'هيتشال' : 'مش هيتشال');
     final labelColor = selected ? green : (willDelete ? red : muted);
-    final title = row.name.trim().isEmpty || row.name == 'بدون اسم'
-        ? (row.number.isEmpty ? 'بدون اسم' : row.number)
+    final title = row.unnamed
+        ? (row.numbers.isEmpty ? 'بدون اسم' : row.numbers.first)
         : row.name;
+    final extra = row.numbers.length > 1 ? ' · ${row.numbers.length} أرقام' : '';
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Material(
@@ -4837,7 +5393,7 @@ class _DedupePageState extends State<DedupePage> {
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
-          onTap: () => setState(() => _keep[index] = row.key),
+          onTap: () => setState(() => _keep[index] = row.id),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             decoration: BoxDecoration(
@@ -4875,7 +5431,7 @@ class _DedupePageState extends State<DedupePage> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${row.accountLabel}${row.number.isEmpty ? '' : ' · ${row.number}'}',
+                        '${row.place}$extra',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 11, color: muted),
@@ -4902,6 +5458,176 @@ class _DedupePageState extends State<DedupePage> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+// ---------------------------------------------------------------- معاينة التحويل للإنجليزي
+
+class ConvItem {
+  final String key;
+  final String contactId;
+  final String arabic;
+  final String auto;
+  final String places;
+  final List<String> rawIds;
+  final CRow? simRow;
+  String english;
+  bool selected = true;
+
+  ConvItem({
+    required this.key,
+    required this.contactId,
+    required this.arabic,
+    required this.auto,
+    required this.places,
+    required this.rawIds,
+    this.simRow,
+  }) : english = auto;
+}
+
+class ConvertPage extends StatefulWidget {
+  final List<ConvItem> items;
+  final String place;
+  final bool dark;
+  const ConvertPage(
+      {super.key, required this.items, required this.place, required this.dark});
+
+  @override
+  State<ConvertPage> createState() => _ConvertPageState();
+}
+
+class _ConvertPageState extends State<ConvertPage> {
+  String _query = '';
+
+  List<ConvItem> get _shown {
+    if (_query.trim().isEmpty) return widget.items;
+    final q = normArabicWord(_query.trim()).toLowerCase();
+    return widget.items
+        .where((i) =>
+            normArabicWord(i.arabic).contains(q) ||
+            i.english.toLowerCase().contains(q))
+        .toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = widget.dark;
+    final shown = _shown;
+    final count = widget.items.where((i) => i.selected).length;
+    final muted = dark ? const Color(0xFF9CA3AF) : kMuted;
+    return Scaffold(
+      appBar: AppBar(title: Text('للإنجليزي · ${widget.place}')),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+            child: Text(
+              'راجع الأسامي وعدّل أي اسم قبل الحفظ؛ تعديلك بيتحفظ والتحويل الجاي بيستخدمه. '
+              'نسخ التطبيقات (واتساب، تليجرام…) مش بتتغير لأن التطبيق هو اللي بيكتب أساميها.',
+              style: TextStyle(fontSize: 12, color: muted),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      prefixIcon: Icon(Icons.search, size: 20),
+                      hintText: 'دوّر',
+                    ),
+                    onChanged: (v) => setState(() => _query = v),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => setState(() {
+                    for (final i in shown) {
+                      i.selected = true;
+                    }
+                  }),
+                  child: const Text('علّم الكل'),
+                ),
+                TextButton(
+                  onPressed: () => setState(() {
+                    for (final i in shown) {
+                      i.selected = false;
+                    }
+                  }),
+                  child: const Text('شيل الكل'),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+              itemCount: shown.length,
+              itemBuilder: (context, index) {
+                final item = shown[index];
+                return Card(
+                  key: ValueKey(item.key),
+                  margin: const EdgeInsets.only(bottom: 6),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 4, 10, 6),
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          value: item.selected,
+                          onChanged: (v) =>
+                              setState(() => item.selected = v ?? false),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(item.arabic,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 13.5, fontWeight: FontWeight.w600)),
+                              Text(item.places,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 10.5, color: muted)),
+                              TextFormField(
+                                initialValue: item.english,
+                                textDirection: TextDirection.ltr,
+                                decoration: const InputDecoration(isDense: true),
+                                onChanged: (v) => item.english = v,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text('$count من ${widget.items.length} معلّم',
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+              ),
+              FilledButton(
+                onPressed: count == 0 ? null : () => Navigator.pop(context, true),
+                child: Text('حفظ $count'),
+              ),
+            ],
           ),
         ),
       ),
@@ -5372,4 +6098,311 @@ class _AddPageState extends State<AddPage> {
       ),
     );
   }
+}
+
+// ---------------------------------------------------------------- عربي → إنجليزي (من غير نت)
+
+/// قاموس الأسماء والكلمات الشائعة بالكتابة المصرية المعتادة.
+/// كل حاجة هنا جوه التطبيق، ومفيش أي اسم بيتبعت لأي مكان.
+const String kNameDict = '''
+محمد=Mohamed;احمد=Ahmed;محمود=Mahmoud;مصطفي=Mostafa;مصطفى=Mostafa;علي=Aly;عمر=Omar;عمرو=Amr;
+حسن=Hassan;حسين=Hussein;حسام=Hossam;ابراهيم=Ibrahim;اسماعيل=Ismail;يوسف=Youssef;يونس=Younes;
+خالد=Khaled;سيد=Sayed;السيد=El Sayed;رمضان=Ramadan;شعبان=Shaaban;رجب=Ragab;عيد=Eid;
+طارق=Tarek;وليد=Walid;هشام=Hesham;شريف=Sherif;كريم=Karim;كمال=Kamal;جمال=Gamal;عادل=Adel;
+عاطف=Atef;عصام=Essam;عماد=Emad;ايمن=Ayman;اشرف=Ashraf;اسامه=Osama;ايهاب=Ehab;ايمان=Eman;
+مجدي=Magdy;فتحي=Fathy;حمدي=Hamdy;رشدي=Roshdy;صبري=Sabry;شكري=Shoukry;فوزي=Fawzy;لطفي=Lotfy;
+رامي=Ramy;سامي=Samy;هاني=Hany;تامر=Tamer;ياسر=Yasser;ناصر=Nasser;منصور=Mansour;منير=Mounir;
+سمير=Samir;امير=Amir;نبيل=Nabil;جلال=Galal;بلال=Belal;صلاح=Salah;فلاح=Fallah;نجيب=Nagib;
+مدحت=Medhat;رافت=Raafat;عزت=Ezzat;حازم=Hazem;حاتم=Hatem;باسم=Basem;باسل=Basel;عاصم=Assem;
+قاسم=Kassem;هيثم=Haitham;معتز=Moataz;مؤمن=Moamen;مومن=Moamen;منتصر=Montaser;مروان=Marwan;
+زياد=Ziad;مازن=Mazen;ماجد=Maged;محسن=Mohsen;مختار=Mokhtar;سعد=Saad;سعيد=Said;سالم=Salem;
+سليمان=Soliman;سلامه=Salama;عبده=Abdo;حماده=Hamada;حمد=Hamad;شادي=Shady;فادي=Fady;وائل=Wael;
+نادر=Nader;ماهر=Maher;طاهر=Taher;ظاهر=Zaher;جابر=Gaber;صابر=Saber;شاكر=Shaker;عامر=Amer;
+فارس=Fares;انس=Anas;ايوب=Ayoub;موسي=Moussa;موسى=Moussa;عيسي=Eissa;عيسى=Eissa;هارون=Haroun;
+نوح=Nouh;ادم=Adam;آدم=Adam;زكريا=Zakaria;يحيي=Yehia;يحيى=Yehia;داود=Dawood;سليم=Selim;
+حمزه=Hamza;ريان=Rayan;مالك=Malek;ملك=Malak;جنه=Gana;جنى=Gana;جني=Gana;نور=Nour;نوران=Nouran;
+فاطمه=Fatma;مريم=Mariam;عائشه=Aisha;عايشه=Aisha;خديجه=Khadiga;زينب=Zeinab;سعاد=Soad;
+هدي=Hoda;هدى=Hoda;منى=Mona;مني=Mona;منه=Menna;رحاب=Rehab;رانيا=Rania;داليا=Dalia;دينا=Dina;
+ريهام=Reham;سهام=Seham;امال=Amal;آمال=Amal;امل=Amal;ابتسام=Ebtesam;اسماء=Asmaa;اسراء=Esraa;
+آيه=Aya;ايه=Aya;اية=Aya;الاء=Alaa;علاء=Alaa;ساره=Sara;سارة=Sara;هبه=Heba;نهي=Noha;نهى=Noha;
+ياسمين=Yasmin;شيماء=Shaimaa;شيما=Shaimaa;نسمه=Nesma;نجلاء=Naglaa;نجوي=Nagwa;نجوى=Nagwa;
+هناء=Hanaa;هند=Hend;وفاء=Wafaa;سميره=Samira;اميره=Amira;نبيله=Nabila;جميله=Gamila;
+سماح=Samah;صفاء=Safaa;رشا=Rasha;غاده=Ghada;عبير=Abeer;مها=Maha;ندي=Nada;ندى=Nada;
+رقيه=Roqaya;فرح=Farah;حبيبه=Habiba;لينا=Lina;ليلي=Laila;ليلى=Laila;سلمي=Salma;سلمى=Salma;
+شهد=Shahd;روان=Rawan;جودي=Gody;تسنيم=Tasneem;رحمه=Rahma;نعمه=Neama;كريمه=Karima;
+سميه=Somaya;ساميه=Samia;ناديه=Nadia;عزه=Azza;نوال=Nawal;فايزه=Fayza;زينات=Zeinat;
+صباح=Sabah;انتصار=Entesar;اعتماد=Eatemad;ام=Om;ابو=Abu;أبو=Abu;بنت=Bent;ابن=Ebn;بن=Ben;
+محمدين=Mohamedein;حسنين=Hassanein;عثمان=Osman;بكر=Bakr;ابوبكر=Abu Bakr;صديق=Seddik;
+فرج=Farag;فرغلي=Farghaly;غريب=Gharib;عرفه=Arafa;عطيه=Attia;عوض=Awad;حجازي=Hegazy;
+شحاته=Shehata;شحات=Shehat;متولي=Metwally;منصور=Mansour;الشافعي=El Shafey;المصري=El Masry;
+الشريف=El Sherif;العربي=El Araby;النجار=El Naggar;الحداد=El Haddad;الدسوقي=El Desouky;
+البنا=El Banna;السعيد=El Said;الشاذلي=El Shazly;الجمال=El Gamal;البحيري=El Behairy;
+زكي=Zaky;ذكي=Zaky;رزق=Rezk;صادق=Sadek;حافظ=Hafez;راضي=Rady;مرسي=Morsy;قنديل=Kandil;
+بدوي=Badawy;سلطان=Soltan;خليل=Khalil;جاد=Gad;نصر=Nasr;نصار=Nassar;شلبي=Shalaby;
+سرور=Sorour;عبدو=Abdo;عزيز=Aziz;مرزوق=Marzouk;مبروك=Mabrouk;بركات=Barakat;فهمي=Fahmy;
+حلمي=Helmy;رفعت=Refaat;سعيده=Saida;مسعد=Mosaad;مسعود=Masoud;محروس=Mahrous;
+عبدالله=Abdallah;عبدالرحمن=Abdelrahman;عبدالرحيم=Abdelrahim;عبدالعزيز=Abdelaziz;
+عبدالحميد=Abdelhamid;عبدالمنعم=Abdelmoneim;عبدالفتاح=Abdelfattah;عبدالقادر=Abdelkader;
+عبدالحليم=Abdelhalim;عبدالسلام=Abdelsalam;عبدالباسط=Abdelbaset;عبدالمجيد=Abdelmeguid;
+عبدالناصر=Abdelnasser;عبدالكريم=Abdelkarim;عبدالغني=Abdelghany;عبدالوهاب=Abdelwahab;
+عبدالعظيم=Abdelazim;عبدالحكيم=Abdelhakim;عبدالجواد=Abdelgawad;عبدالمطلب=Abdelmotaleb;
+عبدالرازق=Abdelrazek;عبدالرؤوف=Abdelraouf;عبدالخالق=Abdelkhalek;عبدالصمد=Abdelsamad;
+عبدالستار=Abdelsattar;عبداللطيف=Abdellatif;عبدالهادي=Abdelhady;عبدالتواب=Abdeltawab;
+عبدالعال=Abdelaal;عبدالنبي=Abdelnaby;عبدالمعطي=Abdelmoaty;عبدالمحسن=Abdelmohsen;
+الحاج=El Hag;حاج=Hag;الحاجه=El Hagga;حاجه=Hagga;دكتور=Dr;دكتوره=Dr;د=Dr;مهندس=Eng;
+مهندسه=Eng;م=Eng;استاذ=Mr;استاذه=Ms;مدام=Madam;مستر=Mr;كابتن=Captain;شيخ=Sheikh;الشيخ=El Sheikh;
+عم=Uncle;خالو=Uncle;خال=Uncle;خاله=Aunt;عمه=Aunt;طنط=Aunt;تيته=Grandma;جدو=Grandpa;
+ماما=Mom;بابا=Dad;اخويا=Brother;اختي=Sister;
+ايزي=Easy;كاش=Cash;فودافون=Vodafone;اتصالات=Etisalat;اورنج=Orange;وي=WE;فوري=Fawry;
+ماركت=Market;سوبرماركت=Supermarket;سوبر=Super;صيدليه=Pharmacy;شركه=Company;سنتر=Center;
+شغل=Work;البيت=Home;بيت=Home;مكتب=Office;باص=Bus;تاكسي=Taxi;اوبر=Uber;كريم_تطبيق=Careem;
+بنك=Bank;البنك=Bank;مطعم=Restaurant;كافيه=Cafe;كوفي=Coffee;جيم=Gym;نادي=Club;مستشفي=Hospital;
+مستشفى=Hospital;عياده=Clinic;معمل=Lab;مدرسه=School;حضانه=Nursery;جامعه=University;
+كهربائي=Electrician;سباك=Plumber;نجار=Carpenter;ميكانيكي=Mechanic;صيانه=Maintenance;
+توصيل=Delivery;دليفري=Delivery;مندوب=Agent;محل=Shop;معرض=Showroom;مول=Mall;فندق=Hotel;
+موبايل=Mobile;موبايلات=Mobiles;كمبيوتر=Computer;لابتوب=Laptop;نت=Internet;انترنت=Internet;
+واي=Wi;فاي=Fi;ستلايت=Satellite;دش=Dish;كاميرات=Cameras;كاميرا=Camera;سيكيوريتي=Security;
+امن=Security;بواب=Doorman;حارس=Guard;سواق=Driver;سائق=Driver;خدمه=Service;العملاء=Customers;
+عملاء=Customers;طوارئ=Emergency;اسعاف=Ambulance;بوليس=Police;شرطه=Police;مطافي=Fire;
+غاز=Gas;مياه=Water;كهربا=Electricity;كهرباء=Electricity;المياه=Water;الغاز=Gas;
+بيشوي=Bishoy;ماريان=Marian;مارينا=Marina;كيرلس=Kirollos;ابانوب=Abanoub;بولس=Boulos;
+بطرس=Boutros;حنا=Hanna;ميخائيل=Mikhail;جورج=George;مايكل=Michael;بيتر=Peter;ماجي=Maggie;
+نرمين=Nermin;شيرين=Sherine;نيفين=Nevine;ميرفت=Mervat;عفاف=Afaf;سوزان=Suzan;هاله=Hala;
+نادين=Nadine;منار=Manar;ايناس=Enas;دعاء=Doaa;ولاء=Walaa;بسنت=Basant;رضا=Reda;زين=Zein;
+ادهم=Adham;اياد=Eyad;سيف=Seif;حسني=Hosny;شوقي=Shawky;شنوده=Shenouda;جرجس=Gerges;مينا=Mina;
+فتح=Fath;الله=Allah;عوني=Awny;سامح=Sameh;ممدوح=Mamdouh;محفوظ=Mahfouz;مرعي=Marey;هيام=Hiam;
+سهير=Soheir;عفت=Effat;بهاء=Bahaa;ضياء=Diaa;رجاء=Ragaa;نشات=Nashat;طلعت=Talaat;ثروت=Sarwat;
+مدحت=Medhat;شوكت=Shawkat;عصمت=Esmat;حشمت=Heshmat;نعمت=Neamat;فريد=Farid;فريده=Farida;
+مجد=Magd;نجلا=Nagla;ريم=Reem;لمياء=Lamiaa;ميار=Mayar;ملك=Malak;جميل=Gamil;سعديه=Saadia;
+بسمه=Basma;بسام=Bassam;هادي=Hady;راضيه=Radia;وداد=Wedad;عبير=Abeer;رياض=Riad;فيصل=Faisal;
+نزار=Nizar;نادر=Nader;عزمي=Azmy;رمزي=Ramzy;حمدان=Hamdan;شاهين=Shahin;غنيم=Ghoneim;
+حنفي=Hanafy;شافعي=Shafey;درويش=Darwish;الحسيني=El Husseiny;الحسني=El Hosseiny;
+عثمان=Osman;يسري=Yousry;يسرا=Yousra;يسرى=Yousra;هويدا=Howayda;نيره=Nayera;ايتن=Eten;
+ويسترن=Western;يونيون=Union;امان=Aman;ممكن=Momken;مصاري=Masary;بي=B;تك=Tech;تاون=Town;
+'''; // نهاية القاموس
+
+final Map<String, String> _dict = () {
+  final out = <String, String>{};
+  for (final part in kNameDict.split(';')) {
+    final i = part.indexOf('=');
+    if (i <= 0) continue;
+    final k = normArabicWord(part.substring(0, i).trim());
+    final v = part.substring(i + 1).trim();
+    if (k.isEmpty || v.isEmpty || k.contains('_')) continue;
+    out[k] = v;
+  }
+  return out;
+}();
+
+/// عدد كلمات القاموس (للاختبار).
+int get translitDictSize => _dict.length;
+
+final RegExp _arabicRe = RegExp(r'[\u0600-\u06FF]');
+
+bool hasArabic(String s) => _arabicRe.hasMatch(s);
+
+/// تطبيع الكلمة العربي للبحث: من غير تشكيل، وأ/إ/آ → ا، ى → ي، ة → ه.
+String normArabicWord(String w) {
+  var s = w.replaceAll(RegExp(r'[\u064B-\u0652\u0640\u0670]'), '');
+  s = s
+      .replaceAll(RegExp('[أإآٱ]'), 'ا')
+      .replaceAll('ى', 'ي')
+      .replaceAll('ة', 'ه')
+      .replaceAll('ؤ', 'و')
+      .replaceAll('ئ', 'ي');
+  return s.trim();
+}
+
+String _cap(String s) =>
+    s.split(' ').map((p) => p.isEmpty ? p : p[0].toUpperCase() + p.substring(1)).join(' ');
+
+const Map<String, String> _cons = {
+  'ب': 'b', 'ت': 't', 'ث': 's', 'ج': 'g', 'ح': 'h', 'خ': 'kh', 'د': 'd', 'ذ': 'z',
+  'ر': 'r', 'ز': 'z', 'س': 's', 'ش': 'sh', 'ص': 's', 'ض': 'd', 'ط': 't', 'ظ': 'z',
+  'غ': 'gh', 'ف': 'f', 'ق': 'k', 'ك': 'k', 'ل': 'l', 'م': 'm', 'ن': 'n', 'ه': 'h',
+  'پ': 'p', 'ڤ': 'v', 'گ': 'g', 'چ': 'ch',
+};
+
+/// تحويل كلمة مش في القاموس حسب النطق المصري (حروف إنجليزي بس، من غير أرقام).
+String transliterateWord(String word) {
+  final w = normArabicWord(word);
+  if (w.isEmpty) return '';
+  // كل حرف: نوعه (ساكن/حرف مد) وكتابته.
+  final units = <List<String>>[]; // [kind, text]  kind: c / v
+  final chars = w.split('');
+  for (var i = 0; i < chars.length; i++) {
+    final ch = chars[i];
+    final first = units.isEmpty;
+    final last = i == chars.length - 1;
+    final prevIsC = units.isNotEmpty && units.last[0] == 'c';
+    if (ch == 'ا') {
+      units.add(['v', first ? 'a' : 'a']);
+    } else if (ch == 'ع') {
+      if (first) {
+        units.add(['v', 'a']);
+      } else if (units.isNotEmpty && units.last[0] == 'v') {
+        // بعد حرف مد: نسيبه
+      } else {
+        units.add(['v', 'a']);
+      }
+    } else if (ch == 'ء') {
+      if (!last && !first && prevIsC) units.add(['v', 'a']);
+    } else if (ch == 'ي') {
+      if (first || !prevIsC) {
+        units.add(['c', 'y']);
+      } else if (last) {
+        units.add(['v', 'y']);
+      } else if (i == 1 && chars.length == 3) {
+        units.add(['v', 'ei']); // سيف → Seif، زين → Zein
+      } else {
+        units.add(['v', 'i']);
+      }
+    } else if (ch == 'و') {
+      if (first || !prevIsC) {
+        units.add(['c', 'w']);
+      } else if (last) {
+        units.add(['v', 'o']);
+      } else {
+        units.add(['v', 'ou']);
+      }
+    } else if (ch == 'ه' && last && !first) {
+      units.add(['v', 'a']);
+    } else {
+      final t = _cons[ch];
+      if (t == null) continue;
+      // حرف مكرر ورا بعض = حرف واحد مشدد
+      if (units.isNotEmpty && units.last[0] == 'c' && units.last[1] == t) continue;
+      units.add(['c', t]);
+    }
+  }
+  // نحط حروف متحركة قصيرة بين السواكن عشان الكلمة تتقري.
+  final out = StringBuffer();
+  var i = 0;
+  while (i < units.length) {
+    if (units[i][0] == 'v') {
+      out.write(units[i][1]);
+      i++;
+      continue;
+    }
+    var j = i;
+    while (j < units.length && units[j][0] == 'c') {
+      j++;
+    }
+    final run = units.sublist(i, j).map((u) => u[1]).toList();
+    final atEnd = j == units.length;
+    final atStart = i == 0;
+    for (var k = 0; k < run.length; k++) {
+      out.write(run[k]);
+      if (k == run.length - 1) break;
+      if (atEnd) {
+        // آخر الكلمة: حسن → Hasan، خالد → Khaled
+        final beforeLast = k == run.length - 2;
+        out.write(beforeLast && !atStart ? 'e' : 'a');
+      } else if (k % 2 == 0) {
+        // نص الكلمة: مجدي → Magdy (حركة بعد أول ساكن بس)
+        out.write('a');
+      }
+    }
+    i = j;
+  }
+  var s = out.toString().replaceAll('aa', 'a').replaceAll('ae', 'e');
+  if (s.isEmpty) return '';
+  return _cap(s);
+}
+
+/// تحويل اسم كامل. overrides = تصحيحات أحمد (كلمة عربي مطبّعة → إنجليزي، أو الاسم كله).
+String toEnglishName(String name, {Map<String, String> overrides = const {}}) {
+  final trimmed = name.trim();
+  if (trimmed.isEmpty || !hasArabic(trimmed)) return trimmed;
+  final whole = normArabicWord(trimmed.replaceAll(RegExp(r'\s+'), ' '));
+  if (overrides.containsKey('#$whole')) return overrides['#$whole']!;
+  final words = trimmed
+      .replaceAll(RegExp(r'[\u064B-\u0652\u0640]'), '')
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty)
+      .toList();
+  // نلزق «عبد» و «ابو بكر» في الكلمة اللي بعدها.
+  final joined = <String>[];
+  for (var i = 0; i < words.length; i++) {
+    final n = normArabicWord(words[i]);
+    if (n == 'عبد' && i + 1 < words.length && hasArabic(words[i + 1])) {
+      joined.add('عبد${words[i + 1]}');
+      i++;
+      continue;
+    }
+    joined.add(words[i]);
+  }
+  final out = <String>[];
+  for (final w in joined) {
+    if (!hasArabic(w)) {
+      out.add(w);
+      continue;
+    }
+    out.add(_wordToEnglish(w, overrides));
+  }
+  return out.where((w) => w.isNotEmpty).join(' ');
+}
+
+String _wordToEnglish(String w, Map<String, String> overrides) {
+  final n = normArabicWord(w);
+  final o = overrides[n] ?? _dict[n];
+  if (o != null) return o;
+  // عبد + اسم مش في القاموس
+  if (n.startsWith('عبد') && n.length > 3) {
+    var rest = n.substring(3);
+    if (rest.startsWith('ال')) rest = rest.substring(2);
+    final r = overrides[rest] ?? _dict[rest] ?? transliterateWord(rest);
+    return 'Abdel${r.toLowerCase()}';
+  }
+  // ال في الأول → El
+  if (n.startsWith('ال') && n.length > 3) {
+    final rest = n.substring(2);
+    final r = overrides[rest] ?? _dict[rest] ?? transliterateWord(rest);
+    return 'El $r';
+  }
+  // و في الأول (و + كلمة معروفة)
+  if (n.startsWith('و') && n.length > 2) {
+    final rest = n.substring(1);
+    final r = overrides[rest] ?? _dict[rest];
+    if (r != null) return 'and $r';
+  }
+  return transliterateWord(n);
+}
+
+/// بيتعلم من تعديل أحمد: لو عدد الكلمات زي بعض، كل كلمة لوحدها؛ وإلا الاسم كله.
+Map<String, String> learnCorrections(String arabic, String auto, String edited) {
+  final out = <String, String>{};
+  final e = edited.trim();
+  if (e.isEmpty || e == auto.trim()) return out;
+  final a = auto.trim().split(RegExp(r'\s+'));
+  final b = e.split(RegExp(r'\s+'));
+  final words = arabic.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+  if (a.length == b.length && words.length == a.length) {
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i] && hasArabic(words[i])) out[normArabicWord(words[i])] = b[i];
+    }
+    if (out.isNotEmpty) return out;
+  }
+  out['#${normArabicWord(arabic.trim().replaceAll(RegExp(r'\s+'), ' '))}'] = e;
+  return out;
+}
+
+const String kTranslitPrefs = 'translit_overrides';
+
+Future<Map<String, String>> loadTranslitOverrides() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(kTranslitPrefs);
+    if (raw == null) return {};
+    return Map<String, String>.from(jsonDecode(raw) as Map);
+  } catch (_) {
+    return {};
+  }
+}
+
+Future<void> saveTranslitOverrides(Map<String, String> map) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(kTranslitPrefs, jsonEncode(map));
+  } catch (_) {}
 }
