@@ -615,8 +615,11 @@ List<Map<String, dynamic>> parseVcards(String text) {
 class UpdateInfo {
   final String version;
   final String apkUrl;
-  const UpdateInfo(this.version, this.apkUrl);
+  final int size; // updresume: حجم الـAPK من GitHub (0 لو مش معروف)
+  const UpdateInfo(this.version, this.apkUrl, [this.size = 0]);
 }
+
+String cleanVersion(String v) => v.replaceAll(RegExp(r'[^0-9.]'), '');
 
 bool _isNewer(String latest, String current) {
   final a = latest.split('.').where((e) => e.isNotEmpty).map(int.tryParse).toList();
@@ -1097,17 +1100,19 @@ Future<UpdateInfo?> checkForUpdate(String current) async {
     if (tag.isEmpty) return null;
     final assets = (map['assets'] as List?) ?? const [];
     String? apk;
+    var apkSize = 0;
     for (final asset in assets) {
       final item = asset as Map;
       final name = (item['name'] as String? ?? '');
       if (name.toLowerCase().endsWith('.apk')) {
         apk = item['browser_download_url'] as String?;
+        apkSize = (item['size'] as num?)?.toInt() ?? 0;
         break;
       }
     }
     if (apk == null) return null;
-    final latest = tag.replaceAll(RegExp(r'[^0-9.]'), '');
-    if (_isNewer(latest, current)) return UpdateInfo(tag, apk);
+    final latest = cleanVersion(tag);
+    if (_isNewer(latest, current)) return UpdateInfo(tag, apk, apkSize);
     return null;
   } catch (_) {
     return null;
@@ -1248,7 +1253,13 @@ class _HomePageState extends State<HomePage> {
   String _progressLabel = 'بينقل';
   bool _downloading = false;
   bool _downloadReady = false;
-  bool _cancelDownload = false;
+  // updresume: حالة ملف التحديث اللي في «التنزيلات» (بيفضل بعد قفل التطبيق)
+  bool _downloadPartial = false;
+  String _updUri = '';
+  String _updPath = '';
+  String _updName = '';
+  String _updEtag = '';
+  String? _readyCachePath;
   double? _downloadProgress;
   int _downloadReceived = 0;
   int _downloadTotal = 0;
@@ -1408,6 +1419,21 @@ class _HomePageState extends State<HomePage> {
       await _load(showSpinner: false);
       return;
     }
+    // updresume: تقدم التنزيل جاي من الكود الأصلي (اللي بينزّل في التنزيلات)
+    kContactsChannel.setMethodCallHandler((call) async {
+      if (call.method == 'updProgress' && mounted && _downloading) {
+        final m = _asMap(call.arguments);
+        final got = (m['got'] as num?)?.toInt() ?? 0;
+        final total = (m['total'] as num?)?.toInt() ?? 0;
+        setState(() {
+          _downloadReceived = got;
+          if (total > 0) _downloadTotal = total;
+          _downloadProgress =
+              _downloadTotal > 0 ? (got / _downloadTotal).clamp(0.0, 1.0) : null;
+        });
+      }
+      return null;
+    });
     unawaited(_checkUpdate());
     unawaited(_loadUndo());
     final ok = await _ensurePermission();
@@ -1419,95 +1445,221 @@ class _HomePageState extends State<HomePage> {
     await _load();
   }
 
+  int get _updPct => _downloadTotal > 0
+      ? ((_downloadReceived * 100) ~/ _downloadTotal).clamp(0, 100)
+      : 0;
+
+  String _updFinalName(String version) =>
+      'A2R-Contacts-${cleanVersion(version)}.apk';
+
+  Future<Map<String, dynamic>> _updNative(
+      String method, Map<String, dynamic> args) async {
+    try {
+      return _asMap(await kContactsChannel.invokeMethod(method, args));
+    } catch (e) {
+      return {'ok': false, 'code': 'error', 'message': '$e'};
+    }
+  }
+
+  Future<void> _saveUpdState(String version, String url, bool done) async {
+    try {
+      await prefs?.setString('upd_version', version);
+      await prefs?.setString('upd_url', url);
+      await prefs?.setInt('upd_total', _downloadTotal);
+      await prefs?.setInt('upd_got', _downloadReceived);
+      await prefs?.setString('upd_uri', _updUri);
+      await prefs?.setString('upd_path', _updPath);
+      await prefs?.setString('upd_name', _updName);
+      await prefs?.setString('upd_etag', _updEtag);
+      await prefs?.setBool('upd_done', done);
+    } catch (_) {}
+  }
+
+  Future<void> _clearUpdState() async {
+    _updUri = '';
+    _updPath = '';
+    _updName = '';
+    _updEtag = '';
+    _readyCachePath = null;
+    _downloadPartial = false;
+    try {
+      for (final k in [
+        'upd_version', 'upd_url', 'upd_total', 'upd_got', 'upd_uri',
+        'upd_path', 'upd_name', 'upd_etag', 'upd_done',
+      ]) {
+        await prefs?.remove(k);
+      }
+    } catch (_) {}
+  }
+
+  /// updresume: عند فتح التطبيق — فيه تحديث نازل كامل/ناقص في التنزيلات من مرة فاتت؟
+  Future<bool> _restoreUpdate() async {
+    final version = prefs?.getString('upd_version') ?? '';
+    final url = prefs?.getString('upd_url') ?? '';
+    if (version.isEmpty || url.isEmpty) return false;
+    if (!_isNewer(cleanVersion(version), kVersion)) {
+      // اتثبّت خلاص أو بقى قديم: نمسح الملف والحالة
+      await _updNative('updDelete', {
+        'uri': prefs?.getString('upd_uri') ?? '',
+        'path': prefs?.getString('upd_path') ?? '',
+      });
+      await _clearUpdState();
+      return false;
+    }
+    _updUri = prefs?.getString('upd_uri') ?? '';
+    _updPath = prefs?.getString('upd_path') ?? '';
+    _updName = prefs?.getString('upd_name') ?? '';
+    _updEtag = prefs?.getString('upd_etag') ?? '';
+    final total = prefs?.getInt('upd_total') ?? 0;
+    final done = prefs?.getBool('upd_done') ?? false;
+    final info = await _updNative('updInfo', {'uri': _updUri, 'path': _updPath});
+    var size = (info['size'] as num?)?.toInt() ?? -1;
+    final sdk = (info['sdk'] as num?)?.toInt() ?? 0;
+    if (size < 0) {
+      // صلاحية التخزين اتشالت (أندرويد 6-9): النسبة من الحالة المحفوظة، والاستكمال بيطلبها تاني
+      if (sdk >= 23 && sdk <= 28 && info['canWrite'] != true) {
+        size = prefs?.getInt('upd_got') ?? 0;
+      } else {
+        await _clearUpdState(); // الملف اتمسح بإيد المستخدم
+        return false;
+      }
+    }
+    if (total > 0 && size > total) {
+      await _updNative('updDelete', {'uri': _updUri, 'path': _updPath});
+      await _clearUpdState();
+      return false;
+    }
+    if (!mounted) return false;
+    setState(() {
+      _update = UpdateInfo(version, url, total);
+      _downloadReceived = size;
+      _downloadTotal = total;
+      _downloadProgress = total > 0 ? (size / total).clamp(0.0, 1.0) : null;
+    });
+    if (done || (total > 0 && size == total)) {
+      // كامل: نسخة كاش + فحص الحجم/النسخة/التوقيع قبل ما نقول «تثبيت»
+      final cp = await _updNative('updCopy', {
+        'uri': _updUri,
+        'path': _updPath,
+        'name': _updFinalName(version),
+      });
+      final cachePath = cp['cachePath'] as String? ?? '';
+      if (cp['ok'] == true &&
+          cachePath.isNotEmpty &&
+          await _verifyApk(cachePath, quiet: true)) {
+        if (!mounted) return true;
+        setState(() {
+          _downloadReady = true;
+          _downloadPartial = false;
+          _downloadProgress = 1;
+          _readyCachePath = cachePath;
+        });
+        return true;
+      }
+      await _updNative('updDelete', {'uri': _updUri, 'path': _updPath});
+      await _clearUpdState();
+      if (mounted) setState(() => _update = null);
+      return false;
+    }
+    if (!mounted) return true;
+    setState(() {
+      _downloadReady = false;
+      _downloadPartial = true;
+    });
+    return true;
+  }
+
   Future<void> _downloadUpdate() async {
     final info = _update;
     if (info == null || _downloading) return;
+    if (_downloadReady) {
+      await _installDownloaded();
+      return;
+    }
+    // أندرويد 6-9: الكتابة في التنزيلات محتاجة صلاحية التخزين (10+ MediaStore من غير صلاحية)
+    final probe = await _updNative('updInfo', {'uri': _updUri, 'path': _updPath});
+    final sdk = (probe['sdk'] as num?)?.toInt() ?? 0;
+    if (sdk >= 23 && sdk <= 28 && probe['canWrite'] != true) {
+      final st = await ph.Permission.storage.request();
+      if (!st.isGranted) {
+        if (!mounted) return;
+        setState(() => _updateError =
+            'لازم تسمح بالتخزين علشان التحديث يتحفظ في التنزيلات ويكمل بعدين.');
+        return;
+      }
+    }
+    final savedVersion = prefs?.getString('upd_version') ?? '';
+    final reuse = savedVersion == info.version && (_updUri.isNotEmpty || _updPath.isNotEmpty);
+    if (!reuse && savedVersion.isNotEmpty) {
+      // نسخة أحدث بتبدّل القديمة: نمسح ملفها من التنزيلات الأول
+      await _updNative('updDelete', {
+        'uri': prefs?.getString('upd_uri') ?? '',
+        'path': prefs?.getString('upd_path') ?? '',
+      });
+      await _clearUpdState();
+      _downloadReceived = 0;
+    }
+    if (!mounted) return;
     setState(() {
       _downloading = true;
       _downloadReady = false;
-      _downloadProgress = 0;
-      _downloadReceived = 0;
-      _downloadTotal = 0;
+      _downloadPartial = false;
+      _downloadProgress =
+          _downloadTotal > 0 ? (_downloadReceived / _downloadTotal).clamp(0.0, 1.0) : 0;
+      if (info.size > 0) _downloadTotal = info.size;
       _updateError = null;
-      _cancelDownload = false;
     });
-    HttpClient? client;
-    IOSink? sink;
-    File? target;
-    try {
-      final cache = await getApplicationCacheDirectory();
-      final folder = Directory('${cache.path}/updates');
-      if (!folder.existsSync()) folder.createSync(recursive: true);
-      target = File('${folder.path}/a2r-${info.version}.apk');
-      if (target.existsSync()) target.deleteSync();
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-      final request = await client.getUrl(Uri.parse(info.apkUrl));
-      request.headers.set('User-Agent', 'A2R-Contacts');
-      final response = await request.close();
-      if (response.statusCode != 200) {
-        throw 'السيرفر رد ${response.statusCode}';
-      }
-      final total = response.contentLength;
-      var received = 0;
-      var shown = 0;
-      sink = target.openWrite();
-      await for (final chunk in response) {
-        if (_cancelDownload) break;
-        sink.add(chunk);
-        received += chunk.length;
-        if (!mounted) return;
-        // fix3: تحديث الشاشة كل ربع ميجا بس، مش مع كل جزء صغير.
-        if (received - shown < 262144 && received != total) continue;
-        shown = received;
-        setState(() {
-          _downloadReceived = received;
-          _downloadTotal = total > 0 ? total : 0;
-          _downloadProgress =
-              total > 0 ? (received / total).clamp(0.0, 1.0) : null;
-        });
-      }
-      await sink.flush();
-      await sink.close();
-      sink = null;
-      if (!_cancelDownload && total > 0 && received != total) {
-        if (target.existsSync()) target.deleteSync();
-        throw 'الملف نزل ناقص (${mbText(received)} من ${mbText(total)})';
-      }
-      if (_cancelDownload) {
-        if (target.existsSync()) target.deleteSync();
-        if (!mounted) return;
-        setState(() {
-          _downloading = false;
-          _downloadProgress = null;
-          _downloadReceived = 0;
-        });
-        return;
-      }
+    final name = _updFinalName(info.version);
+    final res = await _updNative('updDownload', {
+      'url': info.apkUrl,
+      'name': name,
+      'partName': '$name.part',
+      'uri': reuse ? _updUri : '',
+      'path': reuse ? _updPath : '',
+      'total': info.size,
+      'etag': reuse ? _updEtag : '',
+    });
+    _updUri = res['uri'] as String? ?? _updUri;
+    _updPath = res['path'] as String? ?? _updPath;
+    _updName = res['name'] as String? ?? _updName;
+    _updEtag = res['etag'] as String? ?? _updEtag;
+    _downloadReceived = (res['size'] as num?)?.toInt() ?? _downloadReceived;
+    final resTotal = (res['total'] as num?)?.toInt() ?? 0;
+    if (resTotal > 0) _downloadTotal = resTotal;
+    if (res['ok'] == true) {
+      await _saveUpdState(info.version, info.apkUrl, true);
+      _readyCachePath = res['cachePath'] as String?;
       if (!mounted) return;
       setState(() {
         _downloading = false;
         _downloadProgress = 1;
         _downloadReady = true;
+        _downloadPartial = false;
       });
-      await _installApk(target.path);
-    } catch (e) {
-      try {
-        await sink?.close();
-      } catch (_) {}
-      if (!mounted) return;
-      setState(() {
-        _downloading = false;
-        _downloadProgress = null;
-        _downloadReady = false;
-        _updateError = 'مش قادر ينزل التحديث: $e';
-      });
-    } finally {
-      client?.close(force: true);
+      final cp = _readyCachePath;
+      if (cp != null && cp.isNotEmpty) await _installApk(cp);
+      return;
     }
+    // وقف/اتلغى: اللي نزل بيفضل في التنزيلات والحالة بتتحفظ للاستكمال
+    if (_updUri.isNotEmpty || _updPath.isNotEmpty) {
+      await _saveUpdState(info.version, info.apkUrl, false);
+    }
+    if (!mounted) return;
+    setState(() {
+      _downloading = false;
+      _downloadPartial = _downloadReceived > 0;
+      _downloadProgress =
+          _downloadTotal > 0 ? (_downloadReceived / _downloadTotal).clamp(0.0, 1.0) : null;
+      _updateError = res['code'] == 'cancel'
+          ? null
+          : (_downloadPartial
+              ? 'التنزيل وقف عند $_updPct% — دوس «استكمال التحميل» وهنكمّل من مكان ما وقف.'
+              : 'مش قادر ينزل التحديث: ${res['message'] ?? ''}');
+    });
   }
 
   /// قبل التسطيب: نتأكد إن الملف APK لنفس التطبيق، أحدث، وبنفس التوقيع.
-  Future<bool> _verifyApk(String path) async {
+  Future<bool> _verifyApk(String path, {bool quiet = false}) async {
     Map<String, dynamic> res;
     try {
       res = _asMap(await kContactsChannel.invokeMethod('verifyApk', {'path': path}));
@@ -1520,7 +1672,7 @@ class _HomePageState extends State<HomePage> {
       final file = File(path);
       if (file.existsSync()) file.deleteSync();
     } catch (_) {}
-    if (!mounted) return false;
+    if (quiet || !mounted) return false;
     setState(() {
       _downloadReady = false;
       _updateError = 'الملف مش هيتسطب: ${res['message']}';
@@ -1529,14 +1681,22 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _installApk(String path) async {
-    if (!await _verifyApk(path)) return;
+    if (!await _verifyApk(path)) {
+      // الملف الكامل اللي في التنزيلات طلع مش صالح: نمسحه علشان ميعرضش «تثبيت» تاني
+      if (_downloadReady || path == _readyCachePath) {
+        await _updNative('updDelete', {'uri': _updUri, 'path': _updPath});
+        await _clearUpdState();
+        if (mounted) setState(() => _downloadReady = false);
+      }
+      return;
+    }
     try {
       final allowed =
           await kContactsChannel.invokeMethod<bool>('canInstall') ?? true;
       if (!allowed) {
         if (!mounted) return;
         setState(() => _updateError =
-            'اسمح للتطبيق إنه يسطّب من الشاشة اللي هتفتح، وبعدين دوس «تسطيب» تاني.');
+            'اسمح للتطبيق إنه يسطّب من الشاشة اللي هتفتح، وبعدين دوس «تثبيت» تاني.');
         await kContactsChannel.invokeMethod('openInstallSettings');
         return;
       }
@@ -1554,29 +1714,33 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _updateError =
-          'التحديث اتنزل، بس التسطيب محتاج تسمح للتطبيق إنه يسطّب. دوس «تسطيب» تاني ووافق.');
+          'التحديث اتنزل، بس التسطيب محتاج تسمح للتطبيق إنه يسطّب. دوس «تثبيت» تاني ووافق.');
     }
   }
 
   Future<void> _installDownloaded() async {
     final info = _update;
     if (info == null) return;
-    try {
-      final cache = await getApplicationCacheDirectory();
-      final file = File('${cache.path}/updates/a2r-${info.version}.apk');
-      if (!file.existsSync()) {
+    var path = _readyCachePath;
+    if (path == null || path.isEmpty || !File(path).existsSync()) {
+      // الأصل في التنزيلات: نعمل نسخة كاش للفحص/التثبيت
+      final cp = await _updNative('updCopy', {
+        'uri': _updUri,
+        'path': _updPath,
+        'name': _updFinalName(info.version),
+      });
+      path = cp['cachePath'] as String? ?? '';
+      if (cp['ok'] != true || path.isEmpty) {
         if (!mounted) return;
         setState(() {
           _downloadReady = false;
-          _updateError = 'الملف مش موجود، نزّله تاني.';
+          _updateError = 'الملف مش موجود في التنزيلات، نزّله تاني.';
         });
         return;
       }
-      await _installApk(file.path);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _updateError = 'مش قادر يفتح التسطيب: $e');
+      _readyCachePath = path;
     }
+    await _installApk(path);
   }
 
   Future<void> _openUpdatePage() async {
@@ -1589,9 +1753,27 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _checkUpdate() async {
+    if (_downloading) return;
+    await _restoreUpdate(); // اللي نزل قبل كده الأول (حتى لو مفيش نت)
     final info = await checkForUpdate(kVersion);
     if (!mounted || info == null) return;
-    setState(() => _update = info);
+    final cur = _update;
+    if (cur == null) {
+      setState(() => _update = info);
+    } else if (_isNewer(cleanVersion(info.version), cleanVersion(cur.version))) {
+      // في أحدث من اللي نازل: يتعرض هو، والقديم بيتمسح وقت ما التنزيل يبدأ
+      setState(() {
+        _update = info;
+        _downloadReady = false;
+        _downloadPartial = false;
+        _downloadReceived = 0;
+        _downloadTotal = info.size;
+        _downloadProgress = null;
+        _updateError = null;
+      });
+    } else if (info.size > 0 && _downloadTotal <= 0) {
+      setState(() => _downloadTotal = info.size);
+    }
   }
 
   Future<void> _load({bool showSpinner = true}) async {
@@ -5045,12 +5227,15 @@ class _HomePageState extends State<HomePage> {
               dark: dark,
               downloading: _downloading,
               ready: _downloadReady,
+              partial: _downloadPartial,
               progress: _downloadProgress,
               receivedBytes: _downloadReceived,
               totalBytes: _downloadTotal,
               error: _updateError,
               onDownload: _downloadUpdate,
-              onCancel: () => setState(() => _cancelDownload = true),
+              onCancel: () {
+                unawaited(kContactsChannel.invokeMethod('updCancel'));
+              },
               onInstall: _installDownloaded,
               onBrowser: _openUpdatePage,
               onClose: () => setState(() => _update = null),
@@ -6107,6 +6292,7 @@ class UpdateBanner extends StatelessWidget {
   final bool dark;
   final bool downloading;
   final bool ready;
+  final bool partial;
   final double? progress;
   final int receivedBytes;
   final int totalBytes;
@@ -6123,6 +6309,7 @@ class UpdateBanner extends StatelessWidget {
     required this.dark,
     required this.downloading,
     required this.ready,
+    required this.partial,
     required this.progress,
     required this.receivedBytes,
     required this.totalBytes,
@@ -6148,6 +6335,10 @@ class UpdateBanner extends StatelessWidget {
           : 'بينزل التحديث $version… $percent من الحجم';
     } else if (ready) {
       title = 'التحديث $version اتنزل';
+    } else if (partial) {
+      final percent =
+          totalBytes > 0 ? '${((receivedBytes * 100) ~/ totalBytes).clamp(0, 100)}%' : '';
+      title = 'التحديث $version نزل منه $percent وموجود في التنزيلات';
     } else {
       title = 'فيه نسخة جديدة $version';
     }
@@ -6235,7 +6426,7 @@ class UpdateBanner extends StatelessWidget {
                     foregroundColor: Colors.white,
                     minimumSize: const Size(96, 36),
                   ),
-                  child: const Text('تسطيب'),
+                  child: const Text('تثبيت'),
                 ),
                 const SizedBox(width: 8),
                 if (error != null)
@@ -6246,6 +6437,38 @@ class UpdateBanner extends StatelessWidget {
                       style: TextStyle(fontSize: 12, color: foreground),
                     ),
                   ),
+              ],
+            ),
+            if (error != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                error!,
+                style: TextStyle(fontSize: 11, color: muted),
+              ),
+            ],
+          ] else if (partial) ...[
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                FilledButton(
+                  onPressed: onDownload,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: foreground,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(96, 36),
+                  ),
+                  child: Text(totalBytes > 0
+                      ? 'استكمال التحميل ${((receivedBytes * 100) ~/ totalBytes).clamp(0, 100)}%'
+                      : 'استكمال التحميل'),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: onBrowser,
+                  child: Text(
+                    'فتح في المتصفح',
+                    style: TextStyle(fontSize: 12, color: foreground),
+                  ),
+                ),
               ],
             ),
             if (error != null) ...[
