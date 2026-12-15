@@ -61,7 +61,7 @@ jobs:
         if: steps.files.outputs.ready == 'true'
         run: |
           M=android/app/src/main/AndroidManifest.xml
-          sed -i 's#<application#<uses-permission android:name="android.permission.READ_CONTACTS"/>\n    <uses-permission android:name="android.permission.WRITE_CONTACTS"/>\n    <uses-permission android:name="android.permission.CALL_PHONE"/>\n    <uses-permission android:name="android.permission.READ_PHONE_STATE"/>\n    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS"/>\n    <uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n    <application#' $M
+          sed -i 's#<application#<uses-permission android:name="android.permission.READ_CONTACTS"/>\n    <uses-permission android:name="android.permission.WRITE_CONTACTS"/>\n    <uses-permission android:name="android.permission.CALL_PHONE"/>\n    <uses-permission android:name="android.permission.READ_PHONE_STATE"/>\n    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS"/>\n    <uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>\n    <application#' $M
           sed -i 's#<queries>#<queries>\n        <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="https"/></intent>\n        <intent><action android:name="android.intent.action.SENDTO"/><data android:scheme="smsto"/></intent>\n        <intent><action android:name="android.intent.action.DIAL"/><data android:scheme="tel"/></intent>#' $M
           sed -i 's#android:label="a2r_contacts"#android:label="A2R Contacts"#' $M
           sed -i 's#</application>#<provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/></provider>\n    </application>#' $M
@@ -74,6 +74,7 @@ jobs:
           printf '%s\n' '' 'subprojects {' '    tasks.matching { it.name.contains("lintVital") }.configureEach { enabled = false }' '}' >> android/build.gradle.kts
           grep -q 'READ_CONTACTS' $M
           grep -q 'REQUEST_INSTALL_PACKAGES' $M
+          grep -q 'WRITE_EXTERNAL_STORAGE' $M
           grep -q 'FileProvider' $M
           grep -q 'android.permission.INTERNET' $M
           grep -q 'A2R Contacts' $M
@@ -104,9 +105,11 @@ jobs:
           import android.net.Uri
           import android.os.Build
           import android.util.Base64
+          import android.os.Environment
           import android.os.Handler
           import android.os.Looper
           import android.provider.ContactsContract
+          import android.provider.MediaStore
           import android.provider.ContactsContract.CommonDataKinds
           import android.provider.ContactsContract.Data
           import android.provider.ContactsContract.RawContacts
@@ -120,6 +123,11 @@ jobs:
           import io.flutter.plugin.common.MethodCall
           import io.flutter.plugin.common.MethodChannel
           import java.io.File
+          import java.io.FileOutputStream
+          import java.io.OutputStream
+          import java.io.RandomAccessFile
+          import java.net.HttpURLConnection
+          import java.net.URL
           import java.security.MessageDigest
           import java.util.concurrent.Executors
 
@@ -196,8 +204,9 @@ jobs:
                               else -> result.notImplemented()
                           }
                       }
-                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/contacts")
-                      .setMethodCallHandler { call, result ->
+                  val contactsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/contacts")
+                  updChannel = contactsChannel
+                  contactsChannel.setMethodCallHandler { call, result ->
                           when (call.method) {
                               "rawAccounts" -> bg(result) { rawAccounts() }
                               "accountsReport" -> bg(result) { accountsReport() }
@@ -262,6 +271,24 @@ jobs:
                                   val path = call.argument<String>("path") ?: ""
                                   bg(result) { verifyApk(path) }
                               }
+                              // updresume: التنزيل في «التنزيلات» + استكمال بـ Range
+                              "updInfo" -> bg(result) {
+                                  val uri = call.argument<String>("uri") ?: ""
+                                  val path = call.argument<String>("path") ?: ""
+                                  mapOf("ok" to true, "size" to updSize(uri, path), "sdk" to Build.VERSION.SDK_INT,
+                                      "canWrite" to (Build.VERSION.SDK_INT >= 29 || Build.VERSION.SDK_INT < 23 ||
+                                          checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") == PackageManager.PERMISSION_GRANTED))
+                              }
+                              "updDelete" -> bg(result) {
+                                  updDelete(call.argument<String>("uri") ?: "", call.argument<String>("path") ?: "")
+                                  mapOf("ok" to true)
+                              }
+                              "updCopy" -> bg(result) {
+                                  updCopy(call.argument<String>("uri") ?: "", call.argument<String>("path") ?: "",
+                                      call.argument<String>("name") ?: "A2R-Contacts.apk")
+                              }
+                              "updCancel" -> { updCancelFlag = true; result.success(true) }
+                              "updDownload" -> updDownload(call, result)
                               "canInstall" -> {
                                   result.success(
                                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1969,6 +1996,235 @@ jobs:
                   true
               } catch (_: Throwable) {
                   false
+              }
+
+
+              // ------------------------------------------------------------ updresume: تحديث في التنزيلات + استكمال
+              // الملف Download/A2R-Contacts-<النسخة>.apk.part وهو بينزل (باين في التنزيلات)، وبعد ما يخلص بيبقى .apk.
+              // أندرويد 10+: MediaStore Downloads من غير صلاحية. أقدم: ملف عادي (WRITE_EXTERNAL_STORAGE لحد 28).
+              // الاستكمال بـ HTTP Range من حجم الملف الحقيقي، والتحويلات بتتمشى يدويًا علشان Range يفضل.
+              private val updExecutor = Executors.newSingleThreadExecutor()
+              @Volatile private var updCancelFlag = false
+              private var updChannel: MethodChannel? = null
+
+              private fun updSize(uri: String, path: String): Long = try {
+                  when {
+                      uri.isNotEmpty() -> contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.use { it.statSize } ?: -1L
+                      path.isNotEmpty() -> { val f = File(path); if (f.isFile) f.length() else -1L }
+                      else -> -1L
+                  }
+              } catch (e: Throwable) { -1L }
+
+              private fun updDelete(uri: String, path: String) {
+                  try { if (uri.isNotEmpty()) contentResolver.delete(Uri.parse(uri), null, null) } catch (e: Throwable) {}
+                  try { if (path.isNotEmpty()) File(path).delete() } catch (e: Throwable) {}
+              }
+
+              private fun updCacheFile(name: String): File {
+                  val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "")
+                  val d = File(cacheDir, "updates"); d.mkdirs()
+                  return File(d, if (safe.isEmpty()) "A2R-Contacts.apk" else safe)
+              }
+
+              /** نسخة كاش من ملف التنزيلات الكامل علشان الفحص/التثبيت (FileProvider) — الأصل بيفضل في التنزيلات */
+              private fun updCopy(uri: String, path: String, name: String): Map<String, Any?> {
+                  return try {
+                      val out = updCacheFile(name)
+                      val inp = when {
+                          uri.isNotEmpty() -> contentResolver.openInputStream(Uri.parse(uri))
+                          path.isNotEmpty() -> File(path).inputStream()
+                          else -> null
+                      } ?: return mapOf("ok" to false, "code" to "missing", "message" to "الملف مش موجود")
+                      inp.use { i -> FileOutputStream(out).use { o -> i.copyTo(o, 1 shl 16) } }
+                      mapOf("ok" to true, "cachePath" to out.absolutePath, "size" to out.length())
+                  } catch (e: Throwable) {
+                      mapOf("ok" to false, "code" to "copy", "message" to err(e))
+                  }
+              }
+
+              private fun updProgress(got: Long, total: Long) {
+                  mainHandler.post {
+                      try { updChannel?.invokeMethod("updProgress", mapOf("got" to got, "total" to total)) } catch (e: Throwable) {}
+                  }
+              }
+
+              private fun updDownload(call: MethodCall, result: MethodChannel.Result) {
+                  updCancelFlag = false
+                  val url = call.argument<String>("url") ?: ""
+                  val name = call.argument<String>("name") ?: "A2R-Contacts.apk"
+                  val partName = call.argument<String>("partName") ?: (name + ".part")
+                  var uri = call.argument<String>("uri") ?: ""
+                  var path = call.argument<String>("path") ?: ""
+                  var total = (call.argument<Number>("total")?.toLong()) ?: 0L
+                  var etag = call.argument<String>("etag") ?: ""
+                  updExecutor.execute {
+                      var actualName = partName
+                      var got = 0L
+                      val out: Map<String, Any?> = try {
+                          if (uri.isEmpty() && path.isEmpty()) {
+                              if (Build.VERSION.SDK_INT >= 29) {
+                                  val v = ContentValues().apply {
+                                      put(MediaStore.MediaColumns.DISPLAY_NAME, partName)
+                                      put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                                      put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                                      put(MediaStore.MediaColumns.IS_PENDING, 0)
+                                  }
+                                  val u = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                                      ?: throw java.io.IOException("no_downloads")
+                                  uri = u.toString()
+                                  try {
+                                      contentResolver.query(u, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { q ->
+                                          if (q.moveToFirst()) actualName = q.getString(0) ?: actualName
+                                      }
+                                  } catch (e: Throwable) {}
+                              } else {
+                                  val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS); d.mkdirs()
+                                  var f = File(d, partName); var k = 1
+                                  while (f.exists() && k < 100) {
+                                      f = File(d, partName.removeSuffix(".apk.part") + " (" + k + ").apk.part"); k++
+                                  }
+                                  if (!f.createNewFile() && !f.isFile) throw java.io.IOException("no_downloads")
+                                  path = f.absolutePath; actualName = f.name
+                              }
+                          }
+                          var off = updSize(uri, path).coerceAtLeast(0L)
+                          if (total > 0 && off > total) off = 0L
+                          got = off
+                          var restarted = false
+                          var complete = false
+                          while (!complete) {
+                              var u = url; var hops = 0; var c: HttpURLConnection? = null
+                              try {
+                                  while (true) {
+                                      c = URL(u).openConnection() as HttpURLConnection
+                                      c.connectTimeout = 20000; c.readTimeout = 30000; c.instanceFollowRedirects = false
+                                      c.setRequestProperty("User-Agent", "A2R-Contacts")
+                                      if (off > 0) {
+                                          c.setRequestProperty("Range", "bytes=" + off + "-")
+                                          if (etag.isNotEmpty()) c.setRequestProperty("If-Range", etag)
+                                      }
+                                      val code = c.responseCode
+                                      if (code in 301..308 && hops < 6) {
+                                          val loc = c.getHeaderField("Location"); c.disconnect()
+                                          if (loc == null || !loc.startsWith("https://")) throw java.io.IOException("redirect")
+                                          u = loc; hops++; continue
+                                      }
+                                      break
+                                  }
+                                  val conn = c ?: throw java.io.IOException("conn")
+                                  val code = conn.responseCode
+                                  if (code == 416 && off > 0) {
+                                      if (total > 0 && off == total) { got = off; complete = true; break }
+                                      if (!restarted) { restarted = true; off = 0L; continue }
+                                      throw java.io.IOException("http416")
+                                  }
+                                  if (code != 200 && code != 206) throw java.io.IOException("HTTP $code")
+                                  if (code == 206) {
+                                      val m = Regex("bytes (\\d+)-(\\d+)/(\\d+|\\*)").find(conn.getHeaderField("Content-Range") ?: "")
+                                      val startAt = m?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+                                      if (startAt != off) {
+                                          if (!restarted && off > 0) { restarted = true; off = 0L; continue }
+                                          throw java.io.IOException("range")
+                                      }
+                                      val tot = m?.groupValues?.get(3)?.toLongOrNull() ?: 0L
+                                      if (tot > 0) total = tot
+                                  } else off = 0L
+                                  conn.getHeaderField("ETag")?.let { etag = it }
+                                  if (total <= 0) {
+                                      val len = conn.contentLength.toLong()
+                                      if (len > 0) total = off + len
+                                  }
+                                  got = off
+                                  var shown = got
+                                  val append: OutputStream = if (uri.isNotEmpty()) {
+                                      val pfd = contentResolver.openFileDescriptor(Uri.parse(uri), "rw")
+                                          ?: throw java.io.IOException("no_fd")
+                                      val fos = FileOutputStream(pfd.fileDescriptor)
+                                      try {
+                                          val ch = fos.channel
+                                          if (ch.size() > off) ch.truncate(off)
+                                          ch.position(off)
+                                      } catch (t: Throwable) {
+                                          try { fos.close(); pfd.close() } catch (e: Throwable) {}
+                                          throw t
+                                      }
+                                      object : OutputStream() {
+                                          override fun write(b: Int) { fos.write(b) }
+                                          override fun write(b: ByteArray, o: Int, l: Int) { fos.write(b, o, l) }
+                                          override fun flush() { fos.flush() }
+                                          override fun close() {
+                                              try { fos.close() } finally {
+                                                  try { pfd.close() } catch (e: Throwable) {}
+                                              }
+                                          }
+                                      }
+                                  } else {
+                                      val raf = RandomAccessFile(File(path), "rw")
+                                      try { raf.setLength(off); raf.seek(off) } catch (t: Throwable) { raf.close(); throw t }
+                                      object : OutputStream() {
+                                          override fun write(b: Int) { raf.write(b) }
+                                          override fun write(b: ByteArray, o: Int, l: Int) { raf.write(b, o, l) }
+                                          override fun close() { raf.close() }
+                                      }
+                                  }
+                                  conn.inputStream.use { ins ->
+                                      append.use { os ->
+                                          val b = ByteArray(65536)
+                                          while (true) {
+                                              val r = ins.read(b); if (r <= 0) break
+                                              if (updCancelFlag) throw InterruptedException()
+                                              os.write(b, 0, r); got += r
+                                              if (got - shown >= 262144 || got == total) { shown = got; updProgress(got, total) }
+                                          }
+                                      }
+                                  }
+                                  updProgress(got, total)
+                                  if (total > 0 && got != total) throw java.io.IOException("incomplete")
+                                  if (total <= 0) total = got
+                                  complete = true
+                              } finally {
+                                  try { c?.disconnect() } catch (e: Throwable) {}
+                              }
+                          }
+                          // خلص: .part بيبقى .apk في التنزيلات، ونسخة كاش للفحص/التثبيت
+                          try {
+                              if (uri.isNotEmpty()) {
+                                  val v = ContentValues().apply {
+                                      put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                                      put(MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive")
+                                      put(MediaStore.MediaColumns.IS_PENDING, 0)
+                                  }
+                                  if (contentResolver.update(Uri.parse(uri), v, null, null) > 0) actualName = name
+                                  try {
+                                      contentResolver.query(Uri.parse(uri), arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { q ->
+                                          if (q.moveToFirst()) actualName = q.getString(0) ?: actualName
+                                      }
+                                  } catch (e: Throwable) {}
+                              } else if (path.isNotEmpty()) {
+                                  val f = File(path); var dst = File(f.parentFile, name); var k = 1
+                                  while (dst.exists() && dst.absolutePath != f.absolutePath && k < 100) {
+                                      dst = File(f.parentFile, name.removeSuffix(".apk") + " (" + k + ").apk"); k++
+                                  }
+                                  if (f.absolutePath != dst.absolutePath && f.renameTo(dst)) { path = dst.absolutePath; actualName = dst.name }
+                                  try {
+                                      android.media.MediaScannerConnection.scanFile(
+                                          this, arrayOf(path), arrayOf("application/vnd.android.package-archive"), null)
+                                  } catch (e: Throwable) {}
+                              }
+                          } catch (e: Throwable) {}
+                          val cp = updCopy(uri, path, name)
+                          mapOf("ok" to true, "uri" to uri, "path" to path, "name" to actualName,
+                              "size" to got, "total" to total, "etag" to etag,
+                              "cachePath" to (cp["cachePath"] as? String ?: ""))
+                      } catch (ie: InterruptedException) {
+                          mapOf("ok" to false, "code" to "cancel", "message" to "اتلغى", "uri" to uri, "path" to path,
+                              "name" to actualName, "size" to got, "total" to total, "etag" to etag)
+                      } catch (e: Throwable) {
+                          mapOf("ok" to false, "code" to "error", "message" to err(e), "uri" to uri, "path" to path,
+                              "name" to actualName, "size" to got, "total" to total, "etag" to etag)
+                      }
+                      mainHandler.post { try { result.success(out) } catch (e: Throwable) {} }
+                  }
               }
 
               private fun certSet(info: PackageInfo?): Set<String> {
